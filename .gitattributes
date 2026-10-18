@@ -1,5 +1,7 @@
 *.adoc text eol=lf
 *.md text eol=lf
 *.rs text eol=lf
+*.sh text eol=lf
 *.toml text eol=lf
 *.txt text eol=lf
+Makefile text eol=lf

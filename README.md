@@ -5,3 +5,15 @@ Team members:
 - Matt Gleich
 - Nolan Byer
 - Jinhan Lin
+
+## Setup
+
+To run this project please make sure that you have [multipass](https://canonical.com/multipass) installed on your system. This is used to launch the Ubuntu VM used for development. Once you have it installed run the following commands:
+
+1. `make setup` (installs the VM on you machine)
+2. `make start` (runs the VM and copies the current directory to the machine)
+3. `make shell` (connects you to a shell running the program)
+4. `cargo run` (the VM comes with the rust toolchains installed so you can just run cargo run to run the project)
+5. `make sync` (syncs changes from the host files here in this directory over to the VM)
+6. `make stop` (stops the VM for when you're done with development)
+7. `make cleanup` (deletes the VM for when you're done with this project)
