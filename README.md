@@ -1,7 +1,7 @@
-# Project Title
+# crabber
 
 Team members:
 
-- Name1
-- Name2
-- Name3
+- Matt Gleich
+- Nolan Byer
+- Jinhan Lin
