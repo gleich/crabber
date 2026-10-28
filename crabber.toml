@@ -1,0 +1,2 @@
+root_filesystem = "/home/matt/crabber/rootfs/alpine"
+container_path = "/tmp/crabber/c1"
