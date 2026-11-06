@@ -2,6 +2,7 @@ use clap::Parser;
 use tracing::{Level, info};
 
 mod cli;
+mod container;
 
 fn main() {
     let args = cli::Args::parse();
