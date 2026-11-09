@@ -11,7 +11,7 @@ MULTIPASS ?=
 
 export VM_NAME UBUNTU_VERSION VM_CPUS VM_MEMORY VM_DISK RUST_TOOLCHAIN MULTIPASS
 
-.PHONY: help setup start stop cleanup shell sync
+.PHONY: help setup start stop cleanup shell sync pull
 
 help:
 	@printf '%s\n' \
@@ -19,11 +19,12 @@ help:
 		'make start   Start an existing VM and refresh its project copy' \
 		'make shell   Start, refresh the project, and open a shell in ~/crabber' \
 		'make sync    Refresh the project copy in a running VM' \
+		'make pull    Copy the project from a running VM back to a clean host checkout' \
 		'make stop    Stop the VM' \
 		'make cleanup Permanently delete this VM and its disk' \
 		'' \
-		'Edit files on the host. Sync replaces the VM checkout, except .git and target.' \
+		'Sync replaces the VM checkout and pull replaces the host checkout, except .git and target.' \
 		'WSL uses Windows Multipass through multipass.exe.'
 
-setup start stop cleanup shell sync:
+setup start stop cleanup shell sync pull:
 	@bash scripts/vm.sh $@

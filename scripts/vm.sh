@@ -3,6 +3,7 @@ set -euo pipefail
 
 project_dir=$(pwd -P)
 guest_dir=/home/ubuntu/crabber
+guest_pull_archive=/home/ubuntu/.crabber-pull.tar.gz
 multipass=${MULTIPASS:-}
 
 if [[ ! "$VM_NAME" =~ ^[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ ]]; then
@@ -45,6 +46,14 @@ require_vm() {
     fi
 }
 
+require_running() {
+    require_vm
+    if [[ "$state" != Running ]]; then
+        echo 'The VM is not running. Run make start first.' >&2
+        exit 1
+    fi
+}
+
 start_vm() {
     require_vm
     "$multipass" start "$VM_NAME"
@@ -68,6 +77,30 @@ tar --no-same-owner -xzf /home/ubuntu/.crabber-project.tar.gz -C "$staging_dir"
 mkdir -p /home/ubuntu/crabber
 rsync -a --delete --exclude='/.git' --exclude='/target' "$staging_dir/" /home/ubuntu/crabber/
 SCRIPT
+}
+
+pull_project() {
+    local_changes=$(git -C "$project_dir" status --porcelain)
+    if [[ -n "$local_changes" ]]; then
+        echo 'The local git working tree has uncommitted changes. Commit or stash them before running make pull.' >&2
+        exit 1
+    fi
+
+    if ! command -v rsync >/dev/null 2>&1; then
+        echo 'rsync was not found on the host. Install it to use make pull.' >&2
+        exit 1
+    fi
+
+    echo "Copying $VM_NAME:$guest_dir to the host project"
+    pull_staging_dir=$(mktemp -d)
+    trap 'rm -rf "$pull_staging_dir"; guest_exec rm -f "$guest_pull_archive"' EXIT
+
+    guest_exec tar -C "$guest_dir" --exclude='./.git' --exclude='./target' -czf "$guest_pull_archive" .
+    "$multipass" transfer "$VM_NAME:$guest_pull_archive" - |
+        tar --no-same-owner -xzf - -C "$pull_staging_dir"
+
+    rsync -a --delete --exclude='/.git' --exclude='/target' --exclude='.DS_Store' \
+        "$pull_staging_dir/" "$project_dir/"
 }
 
 case "$1" in
@@ -95,12 +128,12 @@ case "$1" in
         exec "$multipass" exec "$VM_NAME" --working-directory "$guest_dir" -- bash -il
         ;;
     sync)
-        require_vm
-        if [[ "$state" != Running ]]; then
-            echo 'The VM is not running. Run make start first.' >&2
-            exit 1
-        fi
+        require_running
         sync_project
+        ;;
+    pull)
+        require_running
+        pull_project
         ;;
     stop)
         if [[ -n "$state" ]]; then
