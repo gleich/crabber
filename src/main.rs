@@ -2,7 +2,7 @@ use clap::Parser;
 use tracing::{Level, info};
 
 mod cli;
-mod container;
+mod config;
 
 fn main() {
     let args = cli::Args::parse();
@@ -15,5 +15,6 @@ fn main() {
 
     info!("done starting up program");
     println!("verbose? {}", args.verbosity);
+    config::Config::new(&args).expect("failed to read configuration file");
     info!("exiting program");
 }
