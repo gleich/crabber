@@ -7,60 +7,46 @@ use nix::{
     mount::{MsFlags, mount},
     sched::{CloneFlags, unshare},
     sys::wait::waitpid,
-    unistd::{ForkResult, chroot, execvp, fork, getcwd, gethostname, getpid, getuid, sethostname},
+    unistd::{
+        ForkResult, chroot, execvp, fork, getcwd, getgid, gethostname, getpid, getuid, sethostname,
+    },
 };
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::path::Path;
+use tracing::info;
 
-/// Wrapper struct for arguments to this module.
-#[derive(Debug, Clone)]
-pub struct ContainerConfig {
-    rootfs: PathBuf,
-    container_dir: PathBuf,
-    hostname: String,
-    command: String,
-    args: Vec<String>,
-}
-impl ContainerConfig {
-    /// Public `ContainerConfig` constructor.
-    pub fn new<P1, P2>( rootfs: P1, container_dir: P2, hostname: String, command: String, args: Vec<String> ) -> Result<Self> 
-    where
-        P1: Into<PathBuf>,
-        P2: Into<PathBuf>,
-    {
-        let rootfs = rootfs.into();
-        let container_dir = container_dir.into();
-
-        if !rootfs.exists() {
-            anyhow::bail!("RootFS directory does not exist: {:?}", rootfs);
-        }
-        if !container_dir.exists() {
-            std::fs::create_dir_all(&container_dir)
-                .context("Failed to create container mount directory")?;
-        }
-
-        Ok(Self{rootfs, container_dir, hostname, command, args})
-    }
-}
+use crate::config::Config;
 
 /// The main entry point to request and spawn an isolated container.
 /// Forks the container into a subprocess.
-pub fn spawn_container(config: ContainerConfig) -> Result<()> {
+pub fn spawn_container(config: &Config) -> Result<()> {
+    prepare_directories(config)?;
+
     // User Namespace Initialization
-    let uid_map = format!("0 {} 1\n", nix::unistd::getuid());
-    let gid_map = format!("0 {} 1\n", nix::unistd::getgid());
-    
+    let uid = getuid();
+    let gid = getgid();
+    let uid_map = format!("0 {} 1\n", uid);
+    let gid_map = format!("0 {} 1\n", gid);
+
     unshare(CloneFlags::CLONE_NEWUSER).context("Failed to unshare user namespace")?;
     write_proc_mappings(&uid_map, &gid_map).context("Failed to configure user/group mappings")?;
+    info!(
+        "created user namespace mapping uid {} and gid {} to root",
+        uid, gid
+    );
 
     // PID Namespace Initialization - next forked child will be PID 1
     unshare(CloneFlags::CLONE_NEWPID).context("Failed to unshare PID namespace")?;
+    info!("created pid namespace");
 
     // Container Fork
     match unsafe { fork() } {
         Ok(ForkResult::Parent { child }) => {
+            info!("forked container process with pid {}", child);
             // The host program waits here until the container finishes executing
-            waitpid(child, None).context("Failed while waiting for container process")?;
+            let status =
+                waitpid(child, None).context("Failed while waiting for container process")?;
+            info!("container process exited with {:?}", status);
             Ok(())
         }
         Ok(ForkResult::Child) => {
@@ -76,28 +62,49 @@ pub fn spawn_container(config: ContainerConfig) -> Result<()> {
     }
 }
 
+/// Ensures the rootfs exists and creates the container mount directory if needed.
+fn prepare_directories(config: &Config) -> Result<()> {
+    if !Path::new(&config.root_filesystem).exists() {
+        anyhow::bail!(
+            "RootFS directory does not exist: {:?}",
+            config.root_filesystem
+        );
+    }
+    std::fs::create_dir_all(&config.container_path)
+        .context("Failed to create container mount directory")?;
+    info!("prepared container directory at {}", config.container_path);
+    Ok(())
+}
+
 /// Sets up remaining namespaces (UTS, Mount) and replaces the process image via execvp.
-fn run_container(config: ContainerConfig) -> Result<()> {
+fn run_container(config: &Config) -> Result<()> {
     // === UTS NAMESPACE ===
     unshare(CloneFlags::CLONE_NEWUTS).context("Failed to isolate UTS namespace")?;
     sethostname(&config.hostname).context("Failed to set container hostname")?;
+    info!("created uts namespace with hostname {}", config.hostname);
 
     // === MOUNT NAMESPACE ===
     unshare(CloneFlags::CLONE_NEWNS).context("Failed to isolate mount namespace")?;
-    
+    info!("created mount namespace");
+
     // mount rootfs where it was configured to go
     mount(
-        Some(&config.rootfs),
-        &config.container_dir,
+        Some(config.root_filesystem.as_str()),
+        config.container_path.as_str(),
         None::<&str>,
         MsFlags::MS_BIND,
         None::<&str>,
     )
     .context("Failed to mount rootfs")?;
+    info!(
+        "mounted {} at {}",
+        config.root_filesystem, config.container_path
+    );
 
     // Change the root directory of the process
-    chroot(&config.container_dir).context("Failed to change the root dir")?;
+    chroot(config.container_path.as_str()).context("Failed to change the root dir")?;
     std::env::set_current_dir("/").context("Failed to set working directory to container root")?;
+    info!("changed root to {}", config.container_path);
 
     // Execute whatever command was passed in
     let mut argv: Vec<CString> = Vec::new();
@@ -106,8 +113,9 @@ fn run_container(config: ContainerConfig) -> Result<()> {
         argv.push(CString::new(arg.clone())?);
     }
 
+    info!("executing {} with args {:?}", config.command, config.args);
     execvp(&argv[0], &argv).context("Failed to execute inside container")?;
-    
+
     Ok(())
 }
 

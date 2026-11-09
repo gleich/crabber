@@ -16,6 +16,7 @@ fn main() {
 
     info!("done starting up program");
     println!("verbose? {}", args.verbosity);
-    config::Config::new(&args).expect("failed to read configuration file");
+    let config = config::Config::new(&args).expect("failed to read configuration file");
+    container::spawn_container(&config).expect("failed to spawn container");
     info!("exiting program");
 }

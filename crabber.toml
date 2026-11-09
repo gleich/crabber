@@ -1,2 +1,4 @@
-root_filesystem = "/home/matt/crabber/rootfs/alpine"
+root_filesystem = "/home/ubuntu/rootfs/alpine"
 container_path = "/tmp/crabber/c1"
+hostname = "crabber"
+command = "/bin/sh"

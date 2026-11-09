@@ -10,6 +10,10 @@ use crate::cli;
 pub struct Config {
     pub root_filesystem: String,
     pub container_path: String,
+    pub hostname: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
     #[serde(default)]
     pub environment_variables: HashMap<String, String>,
 }
