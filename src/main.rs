@@ -3,6 +3,7 @@ use tracing::{Level, info};
 
 mod cli;
 mod config;
+mod container;
 
 fn main() {
     let args = cli::Args::parse();
