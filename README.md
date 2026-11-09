@@ -17,3 +17,16 @@ To run this project please make sure that you have [multipass](https://canonical
 5. `make sync` (syncs changes from the host files here in this directory over to the VM)
 6. `make stop` (stops the VM for when you're done with development)
 7. `make cleanup` (deletes the VM for when you're done with this project)
+
+## Checkpoint root filesystem
+
+Inside Ubuntu, follow the [root filesystem setup guide](docs/Rootfs.md), then run:
+
+```sh
+cargo run --bin prepare-rootfs
+cargo test --test prepare_rootfs -- --include-ignored
+```
+
+The Rust utility prepares `/bin/sh`, `/bin/echo`, and basic utilities, and saves
+a matching TOML configuration. Its Rust integration tests work before the
+configuration and container feature branches are integrated.
