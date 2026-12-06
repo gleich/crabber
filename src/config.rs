@@ -16,6 +16,9 @@ pub struct Config {
     pub args: Vec<String>,
     #[serde(default)]
     pub environment_variables: HashMap<String, String>,
+    pub memory_limit_mb: Option<u64>,
+    pub cpu_limit_percent: Option<u64>,
+    pub max_pids: Option<i64>,
 }
 
 impl Config {
