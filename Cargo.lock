@@ -328,6 +328,7 @@ dependencies = [
  "clap",
  "nix 0.31.3",
  "serde",
+ "tempfile",
  "toml",
  "tracing",
  "tracing-subscriber",
