@@ -1,8 +1,10 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// List this user's running containers in the VM
+    /// List this running crabber containers
     Ps,
 }
 
@@ -16,7 +18,7 @@ pub struct Args {
     #[arg(short, long)]
     pub verbosity: bool,
 
-    /// Path to the configuration file
+    /// Relative path to the configuration file
     #[arg(short, long, default_value = "crabber.toml")]
-    pub filepath: String,
+    pub config: PathBuf,
 }

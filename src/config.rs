@@ -23,10 +23,11 @@ pub struct Config {
 
 impl Config {
     pub fn new(args: &cli::Args) -> Result<Self> {
-        let path = &args.filepath;
-        let contents = fs::read_to_string(path).context(format!("reading from {}", path))?;
+        let path = &args.config;
+        let contents =
+            fs::read_to_string(path).context(format!("reading from {}", path.display()))?;
         let config = toml::from_str(&contents).context("parsing toml")?;
-        info!("loaded configuration from {}", path);
+        info!("loaded configuration from {}", path.display());
         Ok(config)
     }
 }
