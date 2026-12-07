@@ -19,6 +19,13 @@ To run this project please make sure that you have [multipass](https://canonical
 7. `make stop` (stops the VM for when you're done with development)
 8. `make cleanup` (deletes the VM for when you're done with this project)
 
+## List running containers
+
+Start a container with `cargo run`. In a second terminal in the same Ubuntu VM,
+run `cargo run -- ps` from the project directory, or `~/crabber/target/debug/crabber ps`
+from anywhere. The list shows your running containers with their ID, hostname,
+VM PID, and command. A shell waiting for input stays on the list until it exits.
+
 ## Checkpoint root filesystem
 
 Inside Ubuntu, follow the [root filesystem setup guide](docs/Rootfs.md), then run:

@@ -5,21 +5,29 @@ Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tr
 use anyhow::Result;
 #[cfg(target_os = "linux")]
 use {
-    anyhow::Context,
+    crate::state,
+    anyhow::{Context, ensure},
     cgroups_rs::{
         CgroupPid,
         fs::{Cgroup, MaxValue, cgroup_builder::CgroupBuilder, hierarchies},
     },
     nix::{
+        errno::Errno,
+        fcntl::OFlag,
         mount::{MsFlags, mount},
         sched::{CloneFlags, unshare},
-        sys::wait::waitpid,
+        sys::wait::{WaitStatus, waitpid},
         unistd::{
             ForkResult, Pid, chroot, execvp, fork, getcwd, getgid, gethostname, getpid, getuid,
-            pipe, read, sethostname, write,
+            pipe, pipe2, sethostname,
         },
     },
-    std::{ffi::CString, path::Path},
+    std::{
+        ffi::CString,
+        fs::File,
+        io::{Read, Write},
+        path::Path,
+    },
     tracing::info,
 };
 
@@ -43,6 +51,7 @@ impl Container<'_> {
     #[cfg(target_os = "linux")]
     pub fn spawn(&self) -> Result<()> {
         prepare_directories(self.config)?;
+        let state_dir = state::prepare_directory()?;
 
         // User Namespace Initialization
         let uid = getuid();
@@ -64,43 +73,63 @@ impl Container<'_> {
 
         // Synchronization pipe so the parent applies cgroup limits before the child calls execvp
         let (read_fd, write_fd) = pipe().context("Failed to create sync pipe")?;
+        // An exec closes the child's write end. A setup failure sends a byte first.
+        let (startup_read, startup_write) =
+            pipe2(OFlag::O_CLOEXEC).context("Failed to create startup notification pipe")?;
 
         // Container Fork
         match unsafe { fork() } {
             Ok(ForkResult::Parent { child }) => {
                 drop(read_fd);
+                drop(startup_write);
                 info!("forked container process with pid {}", child);
 
-                // Configure cgroups and assign the child PID before unblocking the child
-                let cgroup = setup_cgroup(self.config, child)?;
+                let mut cgroup = None;
+                let registration = (|| {
+                    cgroup = setup_cgroup(self.config, child)?;
+                    File::from(write_fd)
+                        .write_all(&[1])
+                        .context("releasing child after cgroup setup")?;
+                    let mut failure = Vec::new();
+                    File::from(startup_read)
+                        .read_to_end(&mut failure)
+                        .context("waiting for container startup")?;
+                    ensure!(failure.is_empty(), "container command failed to start");
+                    state::register(&state_dir, child, self.config)
+                })();
 
-                // Child can continue now, sync pipe did its job
-                let _ = write(&write_fd, &[1u8]);
-                drop(write_fd);
-
-                // The host program waits here until the container finishes executing
-                let status =
-                    waitpid(child, None).context("Failed while waiting for container process")?;
-                info!("container process exited with {:?}", status);
-
-                // Clean up cgroup resources now that the container has exited
+                // Even on startup or bookkeeping failure the parent must reap the child.
+                let waited = loop {
+                    match waitpid(child, None) {
+                        Ok(done @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
+                            info!("container process exited with {:?}", done);
+                            break Ok(());
+                        }
+                        Ok(_) | Err(Errno::EINTR) => continue,
+                        Err(err) => {
+                            break Err(err).context("Failed while waiting for container process");
+                        }
+                    }
+                };
+                let unregistered = registration.and_then(state::unregister);
                 if let Some(cg) = cgroup {
                     cg.delete().context("Failed to delete container cgroup")?;
                     info!("cleaned up cgroup for {}", self.config.hostname);
                 }
-
-                Ok(())
+                waited?;
+                unregistered
             }
             Ok(ForkResult::Child) => {
                 drop(write_fd);
-
-                // Wait for parent to finish setting up cgroup limits
-                let mut buf = [0u8; 1];
-                let _ = read(&read_fd, &mut buf);
-                drop(read_fd);
+                drop(startup_read);
+                // EOF here means that parent setup failed before it released this child.
+                if File::from(read_fd).read_exact(&mut [0]).is_err() {
+                    std::process::exit(1);
+                }
 
                 // Fork successful! Child is in an isolated container
                 if let Err(e) = run_container(self.config) {
+                    let _ = File::from(startup_write).write_all(&[1]);
                     eprintln!("[Container Error]: {:?}", e);
                     std::process::exit(1);
                 }
