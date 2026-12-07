@@ -79,6 +79,25 @@ rsync -a --delete --exclude='/.git' --exclude='/target' "$staging_dir/" /home/ub
 SCRIPT
 }
 
+autosync_project() {
+	marker=$(mktemp)
+	next_marker=$(mktemp)
+	trap 'rm -f "$marker" "$next_marker"' EXIT
+
+	sync_project
+	echo 'Watching for changes. Press Ctrl-C to stop.'
+	while sleep 1; do
+		touch "$next_marker"
+		changed=$(find "$project_dir" \
+			\( -path "$project_dir/.git" -o -path "$project_dir/target" -o -name .DS_Store \) -prune \
+			-o -newer "$marker" -print -quit)
+		if [[ -n "$changed" ]]; then
+			bash "$0" sync || echo 'Sync failed. Retrying on the next change.' >&2
+		fi
+		mv "$next_marker" "$marker"
+	done
+}
+
 pull_project() {
 	local_changes=$(git -C "$project_dir" status --porcelain)
 	if [[ -n "$local_changes" ]]; then
@@ -130,6 +149,10 @@ shell)
 sync)
 	require_running
 	sync_project
+	;;
+autosync)
+	require_running
+	autosync_project
 	;;
 pull)
 	require_running

@@ -15,9 +15,10 @@ To run this project please make sure that you have [multipass](https://canonical
 3. `make shell` (connects you to a shell running the program)
 4. `cargo run` (the VM comes with the rust toolchains installed so you can just run cargo run to run the project)
 5. `make sync` (syncs changes from the host files here in this directory over to the VM)
-6. `make pull` (pulls changes made inside the VM back to the host files in this directory. This replaces the host copy, so it refuses to run if the local git working tree has any uncommitted changes)
-7. `make stop` (stops the VM for when you're done with development)
-8. `make cleanup` (deletes the VM for when you're done with this project)
+6. `make autosync` (same as `make sync`, but keeps running in a separate terminal and syncs every time a file changes. Press Ctrl-C to stop it)
+7. `make pull` (pulls changes made inside the VM back to the host files in this directory. This replaces the host copy, so it refuses to run if the local git working tree has any uncommitted changes)
+8. `make stop` (stops the VM for when you're done with development)
+9. `make cleanup` (deletes the VM for when you're done with this project)
 
 ## List running containers
 
