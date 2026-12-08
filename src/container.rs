@@ -1,168 +1,150 @@
-/*
-Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tree/main
-*/
-
-use anyhow::Result;
-#[cfg(target_os = "linux")]
-use {
-    crate::state,
-    anyhow::{Context, ensure},
-    cgroups_rs::{
-        CgroupPid,
-        fs::{Cgroup, MaxValue, cgroup_builder::CgroupBuilder, hierarchies},
-    },
-    nix::{
-        errno::Errno,
-        fcntl::OFlag,
-        mount::{MsFlags, mount},
-        sched::{CloneFlags, unshare},
-        sys::wait::{WaitStatus, waitpid},
-        unistd::{
-            ForkResult, Pid, chroot, execvp, fork, getcwd, getgid, gethostname, getpid, getuid,
-            pipe, pipe2, sethostname,
-        },
-    },
-    std::{
-        ffi::CString,
-        fs::File,
-        io::{Read, Write},
-        path::Path,
-    },
-    tracing::info,
+use std::{
+    ffi::CString,
+    fs,
+    path::{Path, PathBuf},
 };
 
-use crate::config::Config;
+use anyhow::{Context, Result};
+use cgroups_rs::{
+    CgroupPid,
+    fs::{Cgroup, MaxValue, cgroup_builder::CgroupBuilder, hierarchies},
+};
+use nix::{
+    errno::Errno,
+    mount::{MsFlags, mount},
+    sched::{CloneFlags, unshare},
+    sys::wait::{WaitStatus, waitpid},
+    unistd::{ForkResult, Pid, chroot, execvp, fork, getgid, getuid, sethostname},
+};
+use tracing::info;
 
-pub struct Container<'a> {
-    pub config: &'a Config,
+use crate::{config::CONFIG, handshake, record};
+
+/// the main entry point to spawn an isolated container.
+/// forks the container into a subprocess.
+pub fn spawn() -> Result<()> {
+    let state_dir = record::prepare_directory()?;
+
+    // user namespace initialization
+    let uid = getuid();
+    let gid = getgid();
+    unshare(CloneFlags::CLONE_NEWUSER).context("failed to unshare user namespace")?;
+    fs::write("/proc/self/uid_map", &format!("0 {} 1\n", uid))?; // uid 0 in container = user's uid on host
+    fs::write("/proc/self/setgroups", "deny")?; // required before an unprivileged process can write gid_map
+    fs::write("/proc/self/gid_map", &format!("0 {} 1\n", gid))?; // gid 0 in container = user's gid on host
+    info!(
+        "created user namespace mapping uid {} and gid {} to root",
+        uid, gid
+    );
+
+    // pid namespace initialization - next forked child will be pid 1
+    unshare(CloneFlags::CLONE_NEWPID).context("failed to unshare PID namespace")?;
+    info!("created pid namespace");
+
+    let (parent_handshake, mut child_handshake) =
+        handshake::pair().context("failed to create startup handshake pipes")?;
+
+    // container fork
+    match unsafe { fork() } {
+        Ok(ForkResult::Child) => {
+            drop(parent_handshake);
+            if child_handshake.wait_for_release().is_err() {
+                std::process::exit(1);
+            }
+
+            // fork successful! child is in an isolated container
+            if let Err(e) = run_container() {
+                child_handshake.report_failure();
+                eprintln!("[Container Error]: {:?}", e);
+                std::process::exit(1);
+            }
+            // `execvp` replaces the image. if `run_container` returns `Ok`, something went wrong.
+            unreachable!()
+        }
+        Ok(ForkResult::Parent { child }) => {
+            drop(child_handshake);
+            info!("forked container process with pid {}", child);
+
+            let mut container = Container {
+                pid: child,
+                cgroup: None,
+                record: None,
+            };
+            let started = container.start(parent_handshake, &state_dir);
+            // even on startup or bookkeeping failure the parent must reap the child.
+            let waited = container.wait();
+            let cleaned = container.cleanup();
+            started?;
+            waited?;
+            cleaned
+        }
+        Err(err) => Err(err).context("failed to fork container process"),
+    }
 }
 
-impl Container<'_> {
-    #[cfg(not(target_os = "linux"))]
-    pub fn spawn(&self) -> Result<()> {
-        anyhow::bail!(
-            "cannot spawn {}: containers can only be spawned on Linux",
-            self.config.hostname
-        )
+/// the parent's handle on a forked container process and the resources tied to it.
+struct Container {
+    pid: Pid,
+    cgroup: Option<Cgroup>,
+    record: Option<PathBuf>,
+}
+
+impl Container {
+    /// applies cgroup limits, releases the child, and registers it once its command has started.
+    /// dropping the handshake on failure makes the child exit, so `wait` still returns.
+    fn start(&mut self, handshake: handshake::Parent, state_dir: &Path) -> Result<()> {
+        self.cgroup = setup_cgroup(self.pid)?;
+        handshake.start_child()?;
+        self.record = record::register(state_dir, self.pid)?;
+        Ok(())
     }
 
-    /// The main entry point to request and spawn an isolated container.
-    /// Forks the container into a subprocess.
-    #[cfg(target_os = "linux")]
-    pub fn spawn(&self) -> Result<()> {
-        prepare_directories(self.config)?;
-        let state_dir = state::prepare_directory()?;
-
-        // User Namespace Initialization
-        let uid = getuid();
-        let gid = getgid();
-        let uid_map = format!("0 {} 1\n", uid);
-        let gid_map = format!("0 {} 1\n", gid);
-
-        unshare(CloneFlags::CLONE_NEWUSER).context("Failed to unshare user namespace")?;
-        write_proc_mappings(&uid_map, &gid_map)
-            .context("Failed to configure user/group mappings")?;
-        info!(
-            "created user namespace mapping uid {} and gid {} to root",
-            uid, gid
-        );
-
-        // PID Namespace Initialization - next forked child will be PID 1
-        unshare(CloneFlags::CLONE_NEWPID).context("Failed to unshare PID namespace")?;
-        info!("created pid namespace");
-
-        // Synchronization pipe so the parent applies cgroup limits before the child calls execvp
-        let (read_fd, write_fd) = pipe().context("Failed to create sync pipe")?;
-        // An exec closes the child's write end. A setup failure sends a byte first.
-        let (startup_read, startup_write) =
-            pipe2(OFlag::O_CLOEXEC).context("Failed to create startup notification pipe")?;
-
-        // Container Fork
-        match unsafe { fork() } {
-            Ok(ForkResult::Parent { child }) => {
-                drop(read_fd);
-                drop(startup_write);
-                info!("forked container process with pid {}", child);
-
-                let mut cgroup = None;
-                let registration = (|| {
-                    cgroup = setup_cgroup(self.config, child)?;
-                    File::from(write_fd)
-                        .write_all(&[1])
-                        .context("releasing child after cgroup setup")?;
-                    let mut failure = Vec::new();
-                    File::from(startup_read)
-                        .read_to_end(&mut failure)
-                        .context("waiting for container startup")?;
-                    ensure!(failure.is_empty(), "container command failed to start");
-                    state::register(&state_dir, child, self.config)
-                })();
-
-                // Even on startup or bookkeeping failure the parent must reap the child.
-                let waited = loop {
-                    match waitpid(child, None) {
-                        Ok(done @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
-                            info!("container process exited with {:?}", done);
-                            break Ok(());
-                        }
-                        Ok(_) | Err(Errno::EINTR) => continue,
-                        Err(err) => {
-                            break Err(err).context("Failed while waiting for container process");
-                        }
-                    }
-                };
-                let unregistered = registration.and_then(state::unregister);
-                if let Some(cg) = cgroup {
-                    cg.delete().context("Failed to delete container cgroup")?;
-                    info!("cleaned up cgroup for {}", self.config.hostname);
+    fn wait(&self) -> Result<()> {
+        loop {
+            match waitpid(self.pid, None) {
+                Ok(done @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
+                    info!("container process exited with {:?}", done);
+                    return Ok(());
                 }
-                waited?;
-                unregistered
+                Ok(_) | Err(Errno::EINTR) => continue,
+                Err(err) => {
+                    return Err(err).context("failed while waiting for container process");
+                }
             }
-            Ok(ForkResult::Child) => {
-                drop(write_fd);
-                drop(startup_read);
-                // EOF here means that parent setup failed before it released this child.
-                if File::from(read_fd).read_exact(&mut [0]).is_err() {
-                    std::process::exit(1);
-                }
-
-                // Fork successful! Child is in an isolated container
-                if let Err(e) = run_container(self.config) {
-                    let _ = File::from(startup_write).write_all(&[1]);
-                    eprintln!("[Container Error]: {:?}", e);
-                    std::process::exit(1);
-                }
-                // `execvp` replaces the image. If run_container returns Ok, something went wrong.
-                unreachable!()
-            }
-            Err(err) => Err(err).context("Failed to fork container process"),
         }
     }
+
+    fn cleanup(self) -> Result<()> {
+        let unregistered = record::unregister(self.record);
+        if let Some(cg) = self.cgroup {
+            cg.delete().context("failed to delete container cgroup")?;
+            info!("cleaned up cgroup for {}", CONFIG.name);
+        }
+        unregistered
+    }
 }
 
-/// Configures a cgroup with optional memory, CPU, and PID limits and attaches the child process.
-/// Returns `Ok(None)` if no resource limits were specified in `Config`.
-#[cfg(target_os = "linux")]
-fn setup_cgroup(config: &Config, child_pid: Pid) -> Result<Option<Cgroup>> {
-    if config.memory_limit_mb.is_none()
-        && config.cpu_limit_percent.is_none()
-        && config.max_pids.is_none()
+/// configures a cgroup with optional memory, cpu, and pid limits and attaches the child process.
+/// returns `Ok(None)` if no resource limits were specified in `Config`.
+fn setup_cgroup(child_pid: Pid) -> Result<Option<Cgroup>> {
+    if CONFIG.memory_limit_mb.is_none()
+        && CONFIG.cpu_limit_percent.is_none()
+        && CONFIG.max_pids.is_none()
     {
         return Ok(None);
     }
 
     let hier = hierarchies::auto();
-    let mut builder = CgroupBuilder::new(&config.hostname);
+    let mut builder = CgroupBuilder::new(&CONFIG.name);
 
-    if let Some(mem_mb) = config.memory_limit_mb {
+    if let Some(mem_mb) = CONFIG.memory_limit_mb {
         let bytes = (mem_mb * 1024 * 1024) as i64;
         builder = builder.memory().memory_hard_limit(bytes).done();
         info!("configured cgroup memory limit: {} MB", mem_mb);
     }
 
-    if let Some(cpu_pct) = config.cpu_limit_percent {
-        // 100,000 us (100ms) is the standard Linux CFS period.
+    if let Some(cpu_pct) = CONFIG.cpu_limit_percent {
+        // 100,000 us (100ms) is the standard linux cfs period.
         // e.g., 50% -> 50,000 us quota per 100,000 us period; 200% -> 2 cores.
         let period: u64 = 100_000;
         let quota: i64 = ((cpu_pct * period) / 100) as i64;
@@ -170,7 +152,7 @@ fn setup_cgroup(config: &Config, child_pid: Pid) -> Result<Option<Cgroup>> {
         info!("configured cgroup CPU limit: {}%", cpu_pct);
     }
 
-    if let Some(pids) = config.max_pids {
+    if let Some(pids) = CONFIG.max_pids {
         builder = builder
             .pid()
             .maximum_number_of_processes(MaxValue::Value(pids))
@@ -180,92 +162,49 @@ fn setup_cgroup(config: &Config, child_pid: Pid) -> Result<Option<Cgroup>> {
 
     let cg = builder
         .build(hier)
-        .context("Failed to build cgroup (ensure root privileges or a delegated cgroup slice)")?;
+        .context("failed to build cgroup (ensure root privileges or a delegated cgroup slice)")?;
 
     cg.add_task(CgroupPid::from(child_pid.as_raw() as u64))
-        .context("Failed to assign container process to cgroup")?;
+        .context("failed to assign container process to cgroup")?;
 
     Ok(Some(cg))
 }
 
-/// Ensures the rootfs exists and creates the container mount directory if needed.
-#[cfg(target_os = "linux")]
-fn prepare_directories(config: &Config) -> Result<()> {
-    if !Path::new(&config.root_filesystem).exists() {
-        anyhow::bail!(
-            "RootFS directory does not exist: {:?}",
-            config.root_filesystem
-        );
-    }
-    std::fs::create_dir_all(&config.container_path)
-        .context("Failed to create container mount directory")?;
-    info!("prepared container directory at {}", config.container_path);
-    Ok(())
-}
+/// sets up remaining namespaces (uts, mount) and replaces the process image via `execvp`.
+fn run_container() -> Result<()> {
+    // === uts namespace ===
+    unshare(CloneFlags::CLONE_NEWUTS).context("failed to isolate UTS namespace")?;
+    sethostname(&CONFIG.name).context("failed to set container hostname")?;
+    info!("created uts namespace with hostname {}", CONFIG.name);
 
-/// Sets up remaining namespaces (UTS, Mount) and replaces the process image via execvp.
-#[cfg(target_os = "linux")]
-fn run_container(config: &Config) -> Result<()> {
-    // === UTS NAMESPACE ===
-    unshare(CloneFlags::CLONE_NEWUTS).context("Failed to isolate UTS namespace")?;
-    sethostname(&config.hostname).context("Failed to set container hostname")?;
-    info!("created uts namespace with hostname {}", config.hostname);
-
-    // === MOUNT NAMESPACE ===
-    unshare(CloneFlags::CLONE_NEWNS).context("Failed to isolate mount namespace")?;
+    // === mount namespace ===
+    unshare(CloneFlags::CLONE_NEWNS).context("failed to isolate mount namespace")?;
     info!("created mount namespace");
 
-    // mount rootfs where it was configured to go
+    // bind the rootfs onto itself so it becomes a mount point
+    let rootfs = CONFIG.root_filesystem.as_path();
     mount(
-        Some(config.root_filesystem.as_str()),
-        config.container_path.as_str(),
+        Some(rootfs),
+        rootfs,
         None::<&str>,
         MsFlags::MS_BIND,
         None::<&str>,
     )
-    .context("Failed to mount rootfs")?;
-    info!(
-        "mounted {} at {}",
-        config.root_filesystem, config.container_path
-    );
+    .context("failed to mount rootfs")?;
+    info!("bind mounted {}", rootfs.display());
 
-    // Change the root directory of the process
-    chroot(config.container_path.as_str()).context("Failed to change the root dir")?;
-    std::env::set_current_dir("/").context("Failed to set working directory to container root")?;
-    info!("changed root to {}", config.container_path);
+    // change the root directory of the process
+    chroot(rootfs).context("failed to change the root dir")?;
+    std::env::set_current_dir("/").context("failed to set working directory to container root")?;
+    info!("changed root to {}", rootfs.display());
 
-    // Execute whatever command was passed in
+    // execute whatever command was passed in
     let mut argv: Vec<CString> = Vec::new();
-    argv.push(CString::new(config.command.clone())?);
-    for arg in &config.args {
+    argv.push(CString::new(CONFIG.command.clone())?);
+    for arg in &CONFIG.args {
         argv.push(CString::new(arg.clone())?);
     }
 
-    info!("executing {} with args {:?}", config.command, config.args);
-    execvp(&argv[0], &argv).context("Failed to execute inside container")?;
-
-    Ok(())
-}
-
-/// Helper function to write container UID/GID maps
-#[cfg(target_os = "linux")]
-fn write_proc_mappings(uid_map: &str, gid_map: &str) -> Result<()> {
-    std::fs::write("/proc/self/uid_map", uid_map)?;
-    std::fs::write("/proc/self/setgroups", "deny")?;
-    std::fs::write("/proc/self/gid_map", gid_map)?;
-    Ok(())
-}
-
-/// Prints useful debug info about the current process
-#[cfg(target_os = "linux")]
-pub fn print_debug_info(label: &str) -> Result<()> {
-    println!(
-        "[{}] UID: {}, Hostname: {:?}, PID: {}, CWD: {:?}",
-        label,
-        getuid(),
-        gethostname()?.to_string_lossy(),
-        getpid(),
-        getcwd()?
-    );
-    Ok(())
+    info!("executing {} with args {:?}", CONFIG.command, CONFIG.args);
+    execvp(&argv[0], &argv).context("failed to execute inside container")?;
 }
