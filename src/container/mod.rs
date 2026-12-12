@@ -1,13 +1,14 @@
 /*
 Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tree/main
 */
+mod mounts;
+use mounts::{MountSession, MountSpec};
 
 use anyhow::{Context, Result};
 use cgroups_rs::CgroupPid;
 use cgroups_rs::fs::cgroup_builder::CgroupBuilder;
 use cgroups_rs::fs::{Cgroup, MaxValue, hierarchies};
 use nix::{
-    mount::{MsFlags, mount},
     sched::{CloneFlags, unshare},
     sys::wait::waitpid,
     unistd::{
@@ -120,13 +121,13 @@ fn setup_cgroup(config: &Config, child_pid: Pid) -> Result<Option<Cgroup>> {
         info!("configured cgroup CPU limit: {}%", cpu_pct);
     }
 
-if let Some(pids) = config.max_pids {
-    builder = builder
-        .pid()
-        .maximum_number_of_processes(MaxValue::Value(pids))
-        .done();
-    info!("configured cgroup max PIDs: {}", pids);
-}
+    if let Some(pids) = config.max_pids {
+        builder = builder
+            .pid()
+            .maximum_number_of_processes(MaxValue::Value(pids))
+            .done();
+        info!("configured cgroup max PIDs: {}", pids);
+    }
 
     let cg = builder
         .build(hier)
@@ -163,19 +164,19 @@ fn run_container(config: &Config) -> Result<()> {
     unshare(CloneFlags::CLONE_NEWNS).context("Failed to isolate mount namespace")?;
     info!("created mount namespace");
 
-    // mount rootfs where it was configured to go
-    mount(
-        Some(config.root_filesystem.as_str()),
-        config.container_path.as_str(),
-        None::<&str>,
-        MsFlags::MS_BIND,
-        None::<&str>,
-    )
-    .context("Failed to mount rootfs")?;
-    info!(
-        "mounted {} at {}",
-        config.root_filesystem, config.container_path
-    );
+    let mut session = MountSession::new(&config.root_filesystem, &config.container_path)?;
+
+    // Mount standard virtual filesystems (/proc, /tmp, /dev)
+    session.apply_all(&MountSpec::standard_container_mounts())?;
+
+    // Apply custom bind mounts from TOML or CLI (if any)
+    for raw_spec in &config.mounts {
+        let spec: MountSpec = raw_spec.parse()?;
+        session.apply_one(&spec)?;
+    }
+
+    // Save mounts so they don't disappear when `session` is dropped
+    session.commit();
 
     // Change the root directory of the process
     chroot(config.container_path.as_str()).context("Failed to change the root dir")?;

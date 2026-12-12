@@ -10,4 +10,8 @@ pub struct Args {
     /// Path to the configuration file
     #[arg(short, long, default_value = "crabber.toml")]
     pub filepath: String,
+
+    /// Optional bind mounts in the format 'source:target[:ro|rw]'
+    #[arg(short = 'm', long = "mount")]
+    pub mounts: Vec<String>,
 }
