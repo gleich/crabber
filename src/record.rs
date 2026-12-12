@@ -10,10 +10,10 @@ use nix::unistd::{Pid, getuid};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::config::Config;
+use crate::config::CONFIG;
 
 #[derive(Deserialize, Serialize)]
-struct ContainerRecord {
+struct Record {
     vm_pid: i32,
     start_ticks: u64,
     hostname: String,
@@ -21,13 +21,13 @@ struct ContainerRecord {
     args: Vec<String>,
 }
 
-impl ContainerRecord {
+impl Record {
     fn id(&self) -> String {
         format!("{}-{}", self.vm_pid, self.start_ticks)
     }
 }
 
-/// Resolve this before entering the user namespace, while the VM UID is visible.
+/// resolve this before entering the user namespace, while the vm uid is visible.
 fn runtime_directory() -> Result<PathBuf> {
     let uid = getuid().as_raw();
     let login_dir = PathBuf::from(format!("/run/user/{uid}"));
@@ -36,7 +36,7 @@ fn runtime_directory() -> Result<PathBuf> {
         Some(path) => path.join("crabber"),
         None if login_dir.is_dir() => login_dir.join("crabber"),
         None => {
-            // A non-login shell can lack a runtime directory. PIDs restart each boot.
+            // a non-login shell can lack a runtime directory. pids restart each boot.
             let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
             PathBuf::from(format!("/tmp/crabber-{uid}-{}", boot.trim()))
         }
@@ -65,7 +65,7 @@ fn check_directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A missing or exited process cannot keep a container running.
+/// a missing or exited process cannot keep a container running.
 fn live_start_ticks(pid: i32) -> Result<Option<u64>> {
     let path = format!("/proc/{pid}/stat");
     let stat = match fs::read(&path) {
@@ -77,7 +77,7 @@ fn live_start_ticks(pid: i32) -> Result<Option<u64>> {
 }
 
 fn parse_stat(stat: &[u8]) -> Result<Option<u64>> {
-    // Field 2 is a parenthesized process name and can contain spaces, ')' or non-UTF-8.
+    // field 2 is a parenthesized process name and can contain spaces, ')' or non-utf-8.
     let end = stat
         .iter()
         .rposition(|&byte| byte == b')')
@@ -91,17 +91,17 @@ fn parse_stat(stat: &[u8]) -> Result<Option<u64>> {
     Ok(Some(start.parse()?))
 }
 
-pub fn register(dir: &Path, pid: Pid, config: &Config) -> Result<Option<PathBuf>> {
+pub fn register(dir: &Path, pid: Pid) -> Result<Option<PathBuf>> {
     let vm_pid = pid.as_raw();
     let Some(start_ticks) = live_start_ticks(vm_pid)? else {
         return Ok(None);
     };
-    let record = ContainerRecord {
+    let record = Record {
         vm_pid,
         start_ticks,
-        hostname: config.hostname.clone(),
-        command: config.command.clone(),
-        args: config.args.clone(),
+        hostname: CONFIG.name.clone(),
+        command: CONFIG.command.clone(),
+        args: CONFIG.args.clone(),
     };
     let path = dir.join(format!("{}.toml", record.id()));
     let mut temp = NamedTempFile::new_in(dir)?;
@@ -121,7 +121,7 @@ pub fn unregister(record: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn read_live_record(entry: &fs::DirEntry) -> Result<Option<ContainerRecord>> {
+fn read_live_record(entry: &fs::DirEntry) -> Result<Option<Record>> {
     if !entry.file_type()?.is_file() {
         return Ok(None);
     }
@@ -130,7 +130,7 @@ fn read_live_record(entry: &fs::DirEntry) -> Result<Option<ContainerRecord>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let record: ContainerRecord = toml::from_str(&text)?;
+    let record: Record = toml::from_str(&text)?;
     let live = live_start_ticks(record.vm_pid)? == Some(record.start_ticks);
     Ok(live.then_some(record))
 }
@@ -147,7 +147,7 @@ fn display_arg(arg: &str) -> String {
     }
 }
 
-fn running_containers() -> Result<Vec<ContainerRecord>> {
+fn running_containers() -> Result<Vec<Record>> {
     let dir = runtime_directory()?;
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -177,7 +177,7 @@ pub fn list_running() -> Result<()> {
         println!("No running containers.");
         return Ok(());
     }
-    println!("{:<20} {:<16} {:>7}  COMMAND", "ID", "HOSTNAME", "VM PID");
+    println!("{:<20} {:<16} {:>7}  COMMAND", "ID", "NAME", "VM PID");
     for record in records {
         let command = std::iter::once(&record.command)
             .chain(&record.args)

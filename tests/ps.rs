@@ -70,11 +70,12 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/home/ubuntu/rootfs/alpine"));
     let config = |name: &str, command: &str| {
-        let mount = dir.path().join(name);
         let path = dir.path().join(format!("{name}.toml"));
-        fs::write(&path, format!(
-            "root_filesystem = {rootfs:?}\ncontainer_path = {mount:?}\nhostname = 'same-host'\ncommand = {command:?}"
-        )).unwrap();
+        fs::write(
+            &path,
+            format!("root_filesystem = {rootfs:?}\nhostname = 'same-host'\ncommand = {command:?}"),
+        )
+        .unwrap();
         path
     };
     let start = |name| {
@@ -104,7 +105,7 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         .lines()
         .find(|line| line.split_whitespace().nth(2) == Some(shell_pid.trim()))
         .expect("second shell's VM PID should appear in the list");
-    // Child::wait closes stdin, so each foreground shell receives EOF and exits.
+    // `Child::wait` closes stdin, so each foreground shell receives eof and exits.
     assert!(first.wait().unwrap().success());
     let after = ps(dir.path());
     assert_eq!(after.lines().count(), 2, "{after}");

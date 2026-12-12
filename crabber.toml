@@ -1,4 +1,3 @@
+name = "crabber"
 root_filesystem = "/home/ubuntu/rootfs/alpine"
-container_path = "/tmp/crabber/c1"
-hostname = "crabber"
 command = "/bin/sh"
