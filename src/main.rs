@@ -7,9 +7,11 @@ linux_only! {
     mod config;
     mod container;
     mod handshake;
+    mod image;
+    mod recipe;
     mod record;
 
-    fn main() -> anyhow::Result<()> {
+    fn main() -> anyhow::Result<std::process::ExitCode> {
         cli::run()
     }
 }

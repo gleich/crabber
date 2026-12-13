@@ -1,10 +1,11 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use tracing::{info, warn};
 
@@ -14,7 +15,7 @@ pub enum MountKind {
     /// Virtual process filesystem (/proc)
     Proc,
     /// In-memory temporary filesystem (/tmp, /dev/shm)
-    Tmpfs { size_mb: Option<usize> },
+    Tmpfs { size_mb: usize, mode: u16 },
     /// Host directory or file mapped into the container
     Bind { source: PathBuf, read_only: bool },
 }
@@ -34,10 +35,10 @@ impl MountSpec {
         }
     }
 
-    pub fn tmpfs(target: impl Into<PathBuf>, size_mb: Option<usize>) -> Self {
+    pub fn tmpfs(target: impl Into<PathBuf>, size_mb: usize, mode: u16) -> Self {
         Self {
             target: target.into(),
-            kind: MountKind::Tmpfs { size_mb },
+            kind: MountKind::Tmpfs { size_mb, mode },
         }
     }
 
@@ -53,11 +54,19 @@ impl MountSpec {
 
     /// Shortcut to return the default virtual filesystems most Linux containers expect.
     pub fn standard_container_mounts() -> Vec<Self> {
-        vec![
-            Self::proc("/proc"),
-            Self::tmpfs("/tmp", Some(64)),
-            Self::tmpfs("/dev", Some(16)),
-        ]
+        let mut mounts = vec![Self::proc("/proc"), Self::tmpfs("/dev", 16, 0o755)];
+        mounts.extend(
+            [
+                "/dev/null",
+                "/dev/zero",
+                "/dev/full",
+                "/dev/random",
+                "/dev/urandom",
+            ]
+            .into_iter()
+            .map(|path| Self::bind(path, path, false)),
+        );
+        mounts
     }
 }
 
@@ -102,9 +111,10 @@ pub struct MountSession {
 
 impl MountSession {
     /// Isolates the current namespace and prepares the rootfs.
-    pub fn new(rootfs: impl AsRef<Path>, container_path: impl Into<PathBuf>) -> Result<Self> {
-        let rootfs = rootfs.as_ref();
-        let container_path = container_path.into();
+    pub fn new(rootfs: &Path) -> Result<Self> {
+        let rootfs = rootfs
+            .canonicalize()
+            .context("locating mount root filesystem")?;
 
         // Prevent mount events inside this namespace from leaking to the host
         mount(
@@ -116,25 +126,18 @@ impl MountSession {
         )
         .context("failed to make mount namespace private")?;
 
-        // Bind-mount rootfs onto the empty container_path staging dir
         mount(
-            Some(rootfs),
-            &container_path,
+            Some(&rootfs),
+            &rootfs,
             None::<&str>,
             MsFlags::MS_BIND | MsFlags::MS_REC,
             None::<&str>,
         )
-        .with_context(|| {
-            format!(
-                "failed to bind mount rootfs {} onto {}",
-                rootfs.display(),
-                container_path.display()
-            )
-        })?;
+        .with_context(|| format!("failed to bind mount rootfs {}", rootfs.display()))?;
 
         Ok(Self {
-            rootfs: container_path,
-            mounted_targets: Vec::new(),
+            mounted_targets: vec![rootfs.clone()],
+            rootfs,
             committed: false,
         })
     }
@@ -163,22 +166,18 @@ impl MountSession {
                 )
                 .with_context(|| format!("failed to mount proc at {}", host_target.display()))?;
             }
-            MountKind::Tmpfs { size_mb } => {
-                let data = size_mb.map(|mb| format!("size={mb}m"));
+            MountKind::Tmpfs { size_mb, mode } => {
+                let data = format!("size={size_mb}m,mode={mode:o}");
                 mount(
                     Some("tmpfs"),
                     &host_target,
                     Some("tmpfs"),
                     MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-                    data.as_deref(),
+                    Some(data.as_str()),
                 )
                 .with_context(|| format!("failed to mount tmpfs at {}", host_target.display()))?;
             }
             MountKind::Bind { source, read_only } => {
-                if !source.exists() {
-                    bail!("bind mount source does not exist: {}", source.display());
-                }
-
                 // Initial bind mount
                 mount(
                     Some(source),
@@ -224,23 +223,28 @@ impl MountSession {
         self.committed = true;
     }
 
-    /// Safely joins a container-relative path onto `self.rootfs` without letting
-    /// leading `/` overwrite the rootfs base path.
     fn resolve_in_rootfs(&self, container_path: &Path) -> Result<PathBuf> {
         let stripped = container_path.strip_prefix("/").unwrap_or(container_path);
-
-        // Checks for `..` in paths, which is a common security vulnerability
-        if stripped
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            bail!(
-                "container mount path '{}' cannot contain '..'",
-                container_path.display()
-            );
+        let mut target = self.rootfs.clone();
+        for part in stripped.components() {
+            match part {
+                Component::Normal(name) => target.push(name),
+                Component::CurDir => continue,
+                _ => bail!("invalid container mount path {}", container_path.display()),
+            }
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) => ensure!(
+                    !metadata.file_type().is_symlink(),
+                    "container mount target {} traverses a symbolic link",
+                    container_path.display()
+                ),
+                Err(err) if err.kind() == ErrorKind::NotFound => (),
+                Err(err) => {
+                    return Err(err).with_context(|| format!("checking {}", target.display()));
+                }
+            }
         }
-
-        Ok(self.rootfs.join(stripped))
+        Ok(target)
     }
 }
 
@@ -261,20 +265,20 @@ impl Drop for MountSession {
 
 /// Ensures the destination file or directory exists before calling `mount()`.
 fn prepare_mount_target(host_target: &Path, kind: &MountKind) -> Result<()> {
-    match kind {
-        MountKind::Bind { source, .. } if source.is_file() => {
+    if let MountKind::Bind { source, .. } = kind {
+        let metadata = source
+            .metadata()
+            .with_context(|| format!("reading bind mount source {}", source.display()))?;
+        if !metadata.is_dir() {
             if let Some(parent) = host_target.parent() {
                 fs::create_dir_all(parent)?;
             }
             if !host_target.exists() {
                 fs::File::create(host_target)?;
             }
-        }
-        _ => {
-            fs::create_dir_all(host_target).with_context(|| {
-                format!("failed to create mount directory {}", host_target.display())
-            })?;
+            return Ok(());
         }
     }
-    Ok(())
+    fs::create_dir_all(host_target)
+        .with_context(|| format!("failed to create mount directory {}", host_target.display()))
 }

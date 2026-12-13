@@ -73,15 +73,16 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         let path = dir.path().join(format!("{name}.toml"));
         fs::write(
             &path,
-            format!("root_filesystem = {rootfs:?}\nhostname = 'same-host'\ncommand = {command:?}"),
+            format!("root_filesystem = {rootfs:?}\nname = 'same-host'\ncommand = {command:?}"),
         )
         .unwrap();
         path
     };
     let start = |name| {
         crabber(dir.path())
-            .arg("--filepath")
+            .arg("--config")
             .arg(config(name, "/bin/sh"))
+            .arg("run")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -114,8 +115,9 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
     assert_eq!(ps(dir.path()), "No running containers.\n");
 
     let failed = crabber(dir.path())
-        .arg("--filepath")
+        .arg("--config")
         .arg(config("failed", "/missing"))
+        .arg("run")
         .output()
         .unwrap();
     assert!(!failed.status.success());

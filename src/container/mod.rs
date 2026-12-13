@@ -2,7 +2,14 @@
 Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tree/main
 */
 mod mounts;
-use mounts::{MountSession, MountSpec};
+
+use std::{
+    convert::Infallible,
+    fs,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context, Result};
 use cgroups_rs::{
@@ -10,26 +17,42 @@ use cgroups_rs::{
     fs::{Cgroup, MaxValue, cgroup_builder::CgroupBuilder, hierarchies},
 };
 use nix::{
+    errno::Errno,
     sched::{CloneFlags, unshare},
     sys::wait::{WaitStatus, waitpid},
-    unistd::{ForkResult, Pid, chroot, execvp, fork, getgid, getuid, sethostname},
+    unistd::{ForkResult, Pid, chroot, fork, getgid, getuid, sethostname},
 };
 use tracing::info;
 
-use crate::{config::CONFIG, handshake, record};
+use crate::{config::Config, handshake, record};
+
+use self::mounts::{MountSession, MountSpec};
+
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+pub enum RunMode {
+    Configured,
+    Image,
+}
 
 /// the main entry point to spawn an isolated container.
 /// forks the container into a subprocess.
-pub fn spawn() -> Result<()> {
+pub fn spawn(config: &Config, mode: RunMode, mounts: &[String]) -> Result<u8> {
+    let bind_mounts = config
+        .mounts
+        .iter()
+        .chain(mounts)
+        .map(|spec| spec.parse::<MountSpec>())
+        .collect::<Result<Vec<_>>>()?;
     let state_dir = record::prepare_directory()?;
 
     // user namespace initialization
     let uid = getuid();
     let gid = getgid();
     unshare(CloneFlags::CLONE_NEWUSER).context("failed to unshare user namespace")?;
-    fs::write("/proc/self/uid_map", &format!("0 {} 1\n", uid))?; // uid 0 in container = user's uid on host
+    fs::write("/proc/self/uid_map", format!("0 {} 1\n", uid))?; // uid 0 in container = user's uid on host
     fs::write("/proc/self/setgroups", "deny")?; // required before an unprivileged process can write gid_map
-    fs::write("/proc/self/gid_map", &format!("0 {} 1\n", gid))?; // gid 0 in container = user's gid on host
+    fs::write("/proc/self/gid_map", format!("0 {} 1\n", gid))?; // gid 0 in container = user's gid on host
     info!(
         "created user namespace mapping uid {} and gid {} to root",
         uid, gid
@@ -51,13 +74,10 @@ pub fn spawn() -> Result<()> {
             }
 
             // fork successful! child is in an isolated container
-            if let Err(e) = run_container() {
-                child_handshake.report_failure();
-                eprintln!("[Container Error]: {:?}", e);
-                std::process::exit(1);
-            }
-            // `execvp` replaces the image. if `run_container` returns `Ok`, something went wrong.
-            unreachable!()
+            let Err(error) = run_container(config, mode, &bind_mounts);
+            child_handshake.report_failure();
+            eprintln!("[Container Error]: {error:#}");
+            std::process::exit(1);
         }
         Ok(ForkResult::Parent { child }) => {
             drop(child_handshake);
@@ -68,13 +88,14 @@ pub fn spawn() -> Result<()> {
                 cgroup: None,
                 record: None,
             };
-            let started = container.start(parent_handshake, &state_dir);
+            let started = container.start(parent_handshake, &state_dir, config);
             // even on startup or bookkeeping failure the parent must reap the child.
             let waited = container.wait();
             let cleaned = container.cleanup();
             started?;
-            waited?;
-            cleaned
+            let status = waited?;
+            cleaned?;
+            Ok(status)
         }
         Err(err) => Err(err).context("failed to fork container process"),
     }
@@ -90,19 +111,28 @@ struct Container {
 impl Container {
     /// applies cgroup limits, releases the child, and registers it once its command has started.
     /// dropping the handshake on failure makes the child exit, so `wait` still returns.
-    fn start(&mut self, handshake: handshake::Parent, state_dir: &Path) -> Result<()> {
-        self.cgroup = setup_cgroup(self.pid)?;
+    fn start(
+        &mut self,
+        handshake: handshake::Parent,
+        state_dir: &Path,
+        config: &Config,
+    ) -> Result<()> {
+        self.cgroup = setup_cgroup(self.pid, config)?;
         handshake.start_child()?;
-        self.record = record::register(state_dir, self.pid)?;
+        self.record = record::register(state_dir, self.pid, config)?;
         Ok(())
     }
 
-    fn wait(&self) -> Result<()> {
+    fn wait(&self) -> Result<u8> {
         loop {
             match waitpid(self.pid, None) {
-                Ok(done @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
+                Ok(done @ WaitStatus::Exited(_, code)) => {
                     info!("container process exited with {:?}", done);
-                    return Ok(());
+                    return Ok(code as u8);
+                }
+                Ok(done @ WaitStatus::Signaled(_, signal, _)) => {
+                    info!("container process exited with {:?}", done);
+                    return Ok(128 + signal as u8);
                 }
                 Ok(_) | Err(Errno::EINTR) => continue,
                 Err(err) => {
@@ -116,7 +146,7 @@ impl Container {
         let unregistered = record::unregister(self.record);
         if let Some(cg) = self.cgroup {
             cg.delete().context("failed to delete container cgroup")?;
-            info!("cleaned up cgroup for {}", CONFIG.name);
+            info!("cleaned up cgroup for PID {}", self.pid);
         }
         unregistered
     }
@@ -124,28 +154,35 @@ impl Container {
 
 /// configures a cgroup with optional memory, cpu, and pid limits and attaches the child process.
 /// returns `Ok(None)` if no resource limits were specified in `Config`.
-fn setup_cgroup(child_pid: Pid) -> Result<Option<Cgroup>> {
-    if CONFIG.memory_limit_mb.is_none()
-        && CONFIG.cpu_limit_percent.is_none()
-        && CONFIG.max_pids.is_none()
+fn setup_cgroup(child_pid: Pid, config: &Config) -> Result<Option<Cgroup>> {
+    if config.memory_limit_mb.is_none()
+        && config.cpu_limit_percent.is_none()
+        && config.max_pids.is_none()
     {
         return Ok(None);
     }
 
     let hier = hierarchies::auto();
-    let mut builder = CgroupBuilder::new(&CONFIG.name);
+    let name = format!("crabber-{child_pid}");
+    let mut builder = CgroupBuilder::new(&name);
 
-    if let Some(mem_mb) = CONFIG.memory_limit_mb {
-        let bytes = (mem_mb * 1024 * 1024) as i64;
+    if let Some(mem_mb) = config.memory_limit_mb {
+        let bytes = mem_mb
+            .checked_mul(1024 * 1024)
+            .and_then(|bytes| i64::try_from(bytes).ok())
+            .context("memory limit is too large")?;
         builder = builder.memory().memory_hard_limit(bytes).done();
         info!("configured cgroup memory limit: {} MB", mem_mb);
     }
 
-    if let Some(cpu_pct) = CONFIG.cpu_limit_percent {
+    if let Some(cpu_pct) = config.cpu_limit_percent {
         // 100,000 us (100ms) is the standard linux cfs period.
         // e.g., 50% -> 50,000 us quota per 100,000 us period; 200% -> 2 cores.
         let period: u64 = 100_000;
-        let quota: i64 = ((cpu_pct * period) / 100) as i64;
+        let quota = cpu_pct
+            .checked_mul(period)
+            .and_then(|quota| i64::try_from(quota / 100).ok())
+            .context("CPU limit is too large")?;
         builder = builder.cpu().quota(quota).period(period).done();
         info!("configured cgroup CPU limit: {}%", cpu_pct);
     }
@@ -168,29 +205,24 @@ fn setup_cgroup(child_pid: Pid) -> Result<Option<Cgroup>> {
     Ok(Some(cg))
 }
 
-/// sets up remaining namespaces (uts, mount) and replaces the process image via `execvp`.
-fn run_container() -> Result<()> {
+fn run_container(config: &Config, mode: RunMode, bind_mounts: &[MountSpec]) -> Result<Infallible> {
     // === uts namespace ===
     unshare(CloneFlags::CLONE_NEWUTS).context("failed to isolate UTS namespace")?;
-    sethostname(&CONFIG.name).context("failed to set container hostname")?;
-    info!("created uts namespace with hostname {}", CONFIG.name);
+    sethostname(&config.name).context("failed to set container hostname")?;
+    info!("created uts namespace with hostname {}", config.name);
 
     // === mount namespace ===
     unshare(CloneFlags::CLONE_NEWNS).context("failed to isolate mount namespace")?;
     info!("created mount namespace");
 
-    let mut session = MountSession::new(&config.root_filesystem, &config.container_path)?;
-
-    // Mount standard virtual filesystems (/proc, /tmp, /dev)
+    let rootfs = config.root_filesystem.as_path();
+    let mut session = MountSession::new(rootfs)?;
     session.apply_all(&MountSpec::standard_container_mounts())?;
-
-    // Apply custom bind mounts from TOML or CLI (if any)
-    for raw_spec in &config.mounts {
-        let spec: MountSpec = raw_spec.parse()?;
-        session.apply_one(&spec)?;
+    // Image build steps share their rootfs, including files written under /tmp.
+    if let RunMode::Configured = mode {
+        session.apply_one(&MountSpec::tmpfs("/tmp", 64, 0o1777))?;
     }
-
-    // Save mounts so they don't disappear when `session` is dropped
+    session.apply_all(bind_mounts)?;
     session.commit();
 
     // change the root directory of the process
@@ -199,12 +231,18 @@ fn run_container() -> Result<()> {
     info!("changed root to {}", rootfs.display());
 
     // execute whatever command was passed in
-    let mut argv: Vec<CString> = Vec::new();
-    argv.push(CString::new(CONFIG.command.clone())?);
-    for arg in &CONFIG.args {
-        argv.push(CString::new(arg.clone())?);
+    let invocation = &config.invocation;
+    let mut command = Command::new(&invocation.program);
+    if let RunMode::Image = mode {
+        command.env_clear().env("PATH", DEFAULT_PATH);
     }
+    command
+        .args(&invocation.args)
+        .envs(&config.environment_variables);
 
-    info!("executing {} with args {:?}", CONFIG.command, CONFIG.args);
-    execvp(&argv[0], &argv).context("failed to execute inside container")?;
+    info!(
+        "executing {} with args {:?}",
+        invocation.program, invocation.args
+    );
+    Err(command.exec()).context("failed to execute inside container")
 }
