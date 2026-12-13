@@ -126,9 +126,9 @@ fn runs_build_steps_and_starts_each_container_from_a_fresh_rootfs() {
         root.join("Dockerfile"),
         r#"FROM "base rootfs"
 ENV MESSAGE two words
-RUN ["/bin/sh", "-c", "echo \"$MESSAGE\" > /built"]
-RUN test -f /built
-CMD ["/bin/sh", "-c", "cat /built && test ! -e /changed && touch /changed"]
+RUN ["/bin/sh", "-c", "echo \"$MESSAGE\" > /tmp/built"]
+RUN test -f /tmp/built
+CMD ["/bin/sh", "-ec", "test -c /dev/null; echo discarded > /dev/null; cat /tmp/built; test ! -e /tmp/changed; touch /tmp/changed"]
 "#,
     )
     .unwrap();
@@ -139,7 +139,7 @@ CMD ["/bin/sh", "-c", "cat /built && test ! -e /changed && touch /changed"]
             .unwrap()
     };
     success(build());
-    assert!(!base.join("built").exists());
+    assert!(!base.join("tmp/built").exists());
     let run = |args: &[&str]| {
         crabber(root)
             .args(["run", "fixture.tar"])

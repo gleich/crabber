@@ -9,7 +9,7 @@ use tracing::{Level, info};
 
 use crate::{
     config::{Config, Invocation},
-    container::{self, Environment},
+    container::{self, RunMode},
     image::{self, BuildSource},
     record,
 };
@@ -34,6 +34,8 @@ pub enum Command {
     },
     /// List running crabber containers
     Ps,
+    #[command(hide = true)]
+    RunBuildStep { step_config: PathBuf },
 }
 
 #[derive(Parser, Debug)]
@@ -47,7 +49,13 @@ pub struct Args {
     pub verbose: bool,
 
     /// Container configuration file (defaults to crabber.toml for run without an image)
-    #[arg(short, long, visible_short_alias = 'f', visible_alias = "filepath", global = true)]
+    #[arg(
+        short,
+        long,
+        visible_short_alias = 'f',
+        visible_alias = "filepath",
+        global = true
+    )]
     pub config: Option<PathBuf>,
 
     /// Optional bind mounts in the format 'source:target[:ro|rw]'
@@ -68,7 +76,10 @@ pub fn run() -> Result<ExitCode> {
 
     match args.command {
         Command::Build { recipe, output } => {
-            ensure!(args.mounts.is_empty(), "--mount is only supported when running a container");
+            ensure!(
+                args.mounts.is_empty(),
+                "--mount is only supported when running a container"
+            );
             let source = match (recipe.as_deref(), args.config.as_deref()) {
                 (Some(_), Some(_)) => bail!("specify either a build recipe or --config"),
                 (None, Some(path)) => BuildSource::Config(Config::global(Some(path))?),
@@ -81,10 +92,12 @@ pub fn run() -> Result<ExitCode> {
         Command::Run { image, command } => {
             let status = match (image.as_deref(), args.config.as_deref()) {
                 (Some(_), Some(_)) => bail!("an image supplies its own configuration"),
-                (Some(path), None) => image::run(path, Invocation::from_argv(command), &args.mounts)?,
+                (Some(path), None) => {
+                    image::run(path, Invocation::from_argv(command), &args.mounts)?
+                }
                 (None, path) => {
                     let config = Config::global(path)?;
-                    container::spawn(config, Environment::Inherit, &args.mounts)
+                    container::spawn(config, RunMode::Configured, &args.mounts)
                         .context("failed to spawn container")?
                 }
             };
@@ -93,6 +106,11 @@ pub fn run() -> Result<ExitCode> {
         Command::Ps => {
             record::list_running()?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::RunBuildStep { step_config } => {
+            let config = Config::global(Some(&step_config))?;
+            let status = container::spawn(config, RunMode::Image, &[])?;
+            Ok(ExitCode::from(status))
         }
     }
 }

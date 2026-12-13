@@ -30,14 +30,14 @@ use self::mounts::{MountSession, MountSpec};
 
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-pub enum Environment {
-    Inherit,
-    Clean,
+pub enum RunMode {
+    Configured,
+    Image,
 }
 
 /// the main entry point to spawn an isolated container.
 /// forks the container into a subprocess.
-pub fn spawn(config: &Config, environment: Environment, mounts: &[String]) -> Result<u8> {
+pub fn spawn(config: &Config, mode: RunMode, mounts: &[String]) -> Result<u8> {
     let bind_mounts = config
         .mounts
         .iter()
@@ -74,7 +74,7 @@ pub fn spawn(config: &Config, environment: Environment, mounts: &[String]) -> Re
             }
 
             // fork successful! child is in an isolated container
-            let Err(error) = run_container(config, environment, &bind_mounts);
+            let Err(error) = run_container(config, mode, &bind_mounts);
             child_handshake.report_failure();
             eprintln!("[Container Error]: {error:#}");
             std::process::exit(1);
@@ -205,11 +205,7 @@ fn setup_cgroup(child_pid: Pid, config: &Config) -> Result<Option<Cgroup>> {
     Ok(Some(cg))
 }
 
-fn run_container(
-    config: &Config,
-    environment: Environment,
-    bind_mounts: &[MountSpec],
-) -> Result<Infallible> {
+fn run_container(config: &Config, mode: RunMode, bind_mounts: &[MountSpec]) -> Result<Infallible> {
     // === uts namespace ===
     unshare(CloneFlags::CLONE_NEWUTS).context("failed to isolate UTS namespace")?;
     sethostname(&config.name).context("failed to set container hostname")?;
@@ -222,6 +218,10 @@ fn run_container(
     let rootfs = config.root_filesystem.as_path();
     let mut session = MountSession::new(rootfs)?;
     session.apply_all(&MountSpec::standard_container_mounts())?;
+    // Image build steps share their rootfs, including files written under /tmp.
+    if let RunMode::Configured = mode {
+        session.apply_one(&MountSpec::tmpfs("/tmp", 64, 0o1777))?;
+    }
     session.apply_all(bind_mounts)?;
     session.commit();
 
@@ -233,7 +233,7 @@ fn run_container(
     // execute whatever command was passed in
     let invocation = &config.invocation;
     let mut command = Command::new(&invocation.program);
-    if let Environment::Clean = environment {
+    if let RunMode::Image = mode {
         command.env_clear().env("PATH", DEFAULT_PATH);
     }
     command

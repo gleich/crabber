@@ -1,4 +1,7 @@
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -28,7 +31,10 @@ impl Recipe {
             Some((index + 1, keyword.to_ascii_uppercase(), value.trim()))
         });
         let (_, keyword, base) = instructions.next().context("build recipe is empty")?;
-        ensure!(keyword == "FROM" && !base.is_empty(), "build recipe must start with FROM <rootfs directory>");
+        ensure!(
+            keyword == "FROM" && !base.is_empty(),
+            "build recipe must start with FROM <rootfs directory>"
+        );
         let base = if base.starts_with('"') {
             serde_json::from_str::<String>(base).context("invalid quoted FROM path")?
         } else {
@@ -36,11 +42,13 @@ impl Recipe {
         };
         ensure!(!base.is_empty(), "FROM requires a rootfs directory");
         let base = path.parent().unwrap_or(Path::new(".")).join(base);
-        let steps = instructions.map(|(line, keyword, value)| {
-            let step = parse_step(&keyword, value)
-                .with_context(|| format!("{}:{line}", path.display()))?;
-            Ok((line, step))
-        }).collect::<Result<_>>()?;
+        let steps = instructions
+            .map(|(line, keyword, value)| {
+                let step = parse_step(&keyword, value)
+                    .with_context(|| format!("{}:{line}", path.display()))?;
+                Ok((line, step))
+            })
+            .collect::<Result<_>>()?;
         Ok(Self { base, steps })
     }
 }
@@ -53,7 +61,9 @@ fn parse_step(keyword: &str, value: &str) -> Result<Step> {
                 .context("ENV requires a variable and value")?;
             let mut chars = key.chars();
             ensure!(
-                chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                     && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
                 "invalid environment variable name {key:?}"
             );
@@ -62,7 +72,8 @@ fn parse_step(keyword: &str, value: &str) -> Result<Step> {
         "RUN" | "CMD" => {
             ensure!(!value.is_empty(), "{keyword} requires a command");
             let invocation = if value.starts_with('[') {
-                let argv = serde_json::from_str(value).context("expected a JSON array of strings")?;
+                let argv =
+                    serde_json::from_str(value).context("expected a JSON array of strings")?;
                 Invocation::from_argv(argv)
                     .filter(|command| !command.program.is_empty())
                     .context("expected a nonempty command")?

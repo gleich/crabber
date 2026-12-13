@@ -57,10 +57,10 @@ impl Config {
     }
 
     fn read(path: &Path) -> Result<Self> {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let config: Self = toml::from_str(&contents)
-            .with_context(|| format!("parsing {}", path.display()))?;
+        let contents =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let config: Self =
+            toml::from_str(&contents).with_context(|| format!("parsing {}", path.display()))?;
         ensure!(
             config.root_filesystem.is_dir(),
             "{} (root_filesystem) must be a directory",
