@@ -57,12 +57,13 @@ fn archives_the_rootfs_and_portable_configuration() {
     assert!(!conflicting.status.success());
     assert!(String::from_utf8_lossy(&conflicting.stderr).contains("specify either"));
 
-    success(
-        crabber(root)
-            .args(["--config", "crabber.toml", "build", "-o", "fixture.tar"])
-            .output()
-            .unwrap(),
-    );
+    let built = crabber(root)
+        .args(["--config", "crabber.toml", "build", "-o", "fixture.tar"])
+        .output()
+        .unwrap();
+    let progress = String::from_utf8_lossy(&built.stderr);
+    assert!(progress.contains("[1/2] FROM") && progress.contains("[2/2] Exporting fixture.tar"));
+    assert_eq!(success(built), "fixture.tar\n");
 
     let file = fs::File::open(root.join("fixture.tar")).unwrap();
     let mut archive = tar::Archive::new(file);
@@ -138,7 +139,10 @@ CMD ["/bin/sh", "-ec", "test -c /dev/null; echo discarded > /dev/null; cat /tmp/
             .output()
             .unwrap()
     };
-    success(build());
+    let built = build();
+    let progress = String::from_utf8_lossy(&built.stderr);
+    assert!(progress.contains("[2/6] ENV MESSAGE") && progress.contains("[5/6] CMD"));
+    assert_eq!(success(built), "fixture.tar\n");
     assert!(!base.join("tmp/built").exists());
     let run = |args: &[&str]| {
         crabber(root)
