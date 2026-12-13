@@ -39,6 +39,7 @@ fn archives_the_rootfs_and_portable_configuration() {
         root.join("crabber.toml"),
         "name = 'fixture'\nroot_filesystem = 'base'\ncommand = '/bin/tool'\n\
          args = ['two words']\nmemory_limit_mb = 64\ncpu_limit_percent = 25\nmax_pids = 8\n\
+         mounts = ['/host/data:/data:ro']\n\
          [environment_variables]\nMESSAGE = 'hello'\n",
     )
     .unwrap();
@@ -87,6 +88,7 @@ fn archives_the_rootfs_and_portable_configuration() {
                 assert_eq!(metadata["memory_limit_mb"].as_integer(), Some(64));
                 assert_eq!(metadata["cpu_limit_percent"].as_integer(), Some(25));
                 assert_eq!(metadata["max_pids"].as_integer(), Some(8));
+                assert!(!metadata.contains_key("mounts"));
                 saw_manifest = true;
             }
             "rootfs/bin/tool" => saw_executable = entry.header().mode().unwrap() & 0o111 == 0o111,
@@ -159,6 +161,20 @@ CMD ["/bin/sh", "-c", "cat /built && test ! -e /changed && touch /changed"]
         "two words|override\n"
     );
     assert_eq!(run(&["/bin/sh", "-c", "exit 7"]).status.code(), Some(7));
+
+    let host_file = root.join("host-data");
+    fs::write(&host_file, "mounted from host\n").unwrap();
+    let mount = format!("{}:/tmp/host-data:ro", host_file.display());
+    assert_eq!(
+        success(
+            crabber(root)
+                .args(["--mount", &mount, "run", "fixture.tar"])
+                .args(["/bin/sh", "-ec", "test -r /proc/1/stat; cat /tmp/host-data"])
+                .output()
+                .unwrap()
+        ),
+        "mounted from host\n"
+    );
 
     let saved = fs::read(root.join("fixture.tar")).unwrap();
     fs::write(

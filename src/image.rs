@@ -45,6 +45,7 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
                 root_filesystem: base,
                 invocation: Invocation::shell(Vec::new()),
                 environment_variables: Default::default(),
+                mounts: Vec::new(),
                 memory_limit_mb: None,
                 cpu_limit_percent: None,
                 max_pids: None,
@@ -87,6 +88,7 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
     }
 
     config.root_filesystem = ROOTFS.into();
+    config.mounts.clear();
     save(&stage, output, &Manifest { version: IMAGE_VERSION, config })
 }
 
@@ -125,14 +127,15 @@ fn save(stage: &Path, output: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-pub fn run(path: &Path, invocation: Option<Invocation>) -> Result<u8> {
+pub fn run(path: &Path, invocation: Option<Invocation>, mounts: &[String]) -> Result<u8> {
     let staging = tempdir().context("creating image run directory")?;
     let mut config = unpack(path, staging.path())
         .with_context(|| format!("unpacking image {}", path.display()))?;
     if let Some(invocation) = invocation {
         config.invocation = invocation;
     }
-    container::spawn(&config, Environment::Clean).context("failed to run image")
+    config.mounts.clear();
+    container::spawn(&config, Environment::Clean, mounts).context("failed to run image")
 }
 
 fn unpack(path: &Path, destination: &Path) -> Result<Config> {

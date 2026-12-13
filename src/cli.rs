@@ -3,7 +3,7 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tracing::{Level, info};
 
@@ -47,8 +47,12 @@ pub struct Args {
     pub verbose: bool,
 
     /// Container configuration file (defaults to crabber.toml for run without an image)
-    #[arg(short, long, global = true)]
+    #[arg(short, long, visible_short_alias = 'f', visible_alias = "filepath", global = true)]
     pub config: Option<PathBuf>,
+
+    /// Optional bind mounts in the format 'source:target[:ro|rw]'
+    #[arg(short = 'm', long = "mount", global = true)]
+    pub mounts: Vec<String>,
 }
 
 pub fn run() -> Result<ExitCode> {
@@ -64,6 +68,7 @@ pub fn run() -> Result<ExitCode> {
 
     match args.command {
         Command::Build { recipe, output } => {
+            ensure!(args.mounts.is_empty(), "--mount is only supported when running a container");
             let source = match (recipe.as_deref(), args.config.as_deref()) {
                 (Some(_), Some(_)) => bail!("specify either a build recipe or --config"),
                 (None, Some(path)) => BuildSource::Config(Config::global(Some(path))?),
@@ -76,10 +81,10 @@ pub fn run() -> Result<ExitCode> {
         Command::Run { image, command } => {
             let status = match (image.as_deref(), args.config.as_deref()) {
                 (Some(_), Some(_)) => bail!("an image supplies its own configuration"),
-                (Some(path), None) => image::run(path, Invocation::from_argv(command))?,
+                (Some(path), None) => image::run(path, Invocation::from_argv(command), &args.mounts)?,
                 (None, path) => {
                     let config = Config::global(path)?;
-                    container::spawn(config, Environment::Inherit)
+                    container::spawn(config, Environment::Inherit, &args.mounts)
                         .context("failed to spawn container")?
                 }
             };

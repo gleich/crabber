@@ -19,6 +19,8 @@ pub struct Config {
     pub invocation: Invocation,
     #[serde(default)]
     pub environment_variables: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<String>,
     pub memory_limit_mb: Option<u64>,
     pub cpu_limit_percent: Option<u64>,
     pub max_pids: Option<i64>,

@@ -1,3 +1,8 @@
+/*
+Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tree/main
+*/
+mod mounts;
+
 use std::{
     convert::Infallible,
     fs,
@@ -13,7 +18,6 @@ use cgroups_rs::{
 };
 use nix::{
     errno::Errno,
-    mount::{MsFlags, mount},
     sched::{CloneFlags, unshare},
     sys::wait::{WaitStatus, waitpid},
     unistd::{ForkResult, Pid, chroot, fork, getgid, getuid, sethostname},
@@ -21,6 +25,8 @@ use nix::{
 use tracing::info;
 
 use crate::{config::Config, handshake, record};
+
+use self::mounts::{MountSession, MountSpec};
 
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -31,7 +37,13 @@ pub enum Environment {
 
 /// the main entry point to spawn an isolated container.
 /// forks the container into a subprocess.
-pub fn spawn(config: &Config, environment: Environment) -> Result<u8> {
+pub fn spawn(config: &Config, environment: Environment, mounts: &[String]) -> Result<u8> {
+    let bind_mounts = config
+        .mounts
+        .iter()
+        .chain(mounts)
+        .map(|spec| spec.parse::<MountSpec>())
+        .collect::<Result<Vec<_>>>()?;
     let state_dir = record::prepare_directory()?;
 
     // user namespace initialization
@@ -62,7 +74,7 @@ pub fn spawn(config: &Config, environment: Environment) -> Result<u8> {
             }
 
             // fork successful! child is in an isolated container
-            let Err(error) = run_container(config, environment);
+            let Err(error) = run_container(config, environment, &bind_mounts);
             child_handshake.report_failure();
             eprintln!("[Container Error]: {error:#}");
             std::process::exit(1);
@@ -193,7 +205,11 @@ fn setup_cgroup(child_pid: Pid, config: &Config) -> Result<Option<Cgroup>> {
     Ok(Some(cg))
 }
 
-fn run_container(config: &Config, environment: Environment) -> Result<Infallible> {
+fn run_container(
+    config: &Config,
+    environment: Environment,
+    bind_mounts: &[MountSpec],
+) -> Result<Infallible> {
     // === uts namespace ===
     unshare(CloneFlags::CLONE_NEWUTS).context("failed to isolate UTS namespace")?;
     sethostname(&config.name).context("failed to set container hostname")?;
@@ -203,17 +219,11 @@ fn run_container(config: &Config, environment: Environment) -> Result<Infallible
     unshare(CloneFlags::CLONE_NEWNS).context("failed to isolate mount namespace")?;
     info!("created mount namespace");
 
-    // bind the rootfs onto itself so it becomes a mount point
     let rootfs = config.root_filesystem.as_path();
-    mount(
-        Some(rootfs),
-        rootfs,
-        None::<&str>,
-        MsFlags::MS_BIND,
-        None::<&str>,
-    )
-    .context("failed to mount rootfs")?;
-    info!("bind mounted {}", rootfs.display());
+    let mut session = MountSession::new(rootfs)?;
+    session.apply_all(&MountSpec::standard_container_mounts())?;
+    session.apply_all(bind_mounts)?;
+    session.commit();
 
     // change the root directory of the process
     chroot(rootfs).context("failed to change the root dir")?;
