@@ -54,6 +54,12 @@ fn lists_without_config_and_ignores_reused_pids_and_partial_records() {
     let partial = registry.join("pending.tmp");
     fs::write(&partial, record(ticks)).unwrap();
     assert_eq!(ps(dir.path()), empty);
+    let stale = crabber(dir.path())
+        .args(["exec", "test-shell", "/bin/sh"])
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("no running container"));
 
     fs::rename(partial, registry.join(format!("{pid}-{ticks}.toml"))).unwrap();
     let list = ps(dir.path());
@@ -73,7 +79,10 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         let path = dir.path().join(format!("{name}.toml"));
         fs::write(
             &path,
-            format!("root_filesystem = {rootfs:?}\nname = 'same-host'\ncommand = {command:?}"),
+            format!(
+                "root_filesystem = {rootfs:?}\nname = 'same-host'\ncommand = {command:?}\n\
+                 [environment_variables]\nEXEC_TEST = 'from container'"
+            ),
         )
         .unwrap();
         path
@@ -106,12 +115,113 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         .lines()
         .find(|line| line.split_whitespace().nth(2) == Some(shell_pid.trim()))
         .expect("second shell's VM PID should appear in the list");
+    let first_id = both
+        .lines()
+        .skip(1)
+        .find(|line| *line != survivor)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let second_id = survivor.split_whitespace().next().unwrap();
+    let exec = |selector: &str, args: &[&str]| {
+        crabber(dir.path())
+            .args(["exec", selector])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ambiguous = exec("same-host", &["/bin/sh", "-c", "exit"]);
+    let error = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        !ambiguous.status.success() && error.contains("multiple running containers"),
+        "{error}"
+    );
+    assert!(error.contains(first_id) && error.contains(second_id));
+
+    let joined = exec(
+        first_id,
+        &[
+            "/bin/sh",
+            "-ec",
+            "test \"$$\" -gt 1; test -r /proc/1/stat; test \"$(hostname)\" = same-host; printf '%s\\n' \"$EXEC_TEST\" | tee /tmp/crabber-exec-probe",
+        ],
+    );
+    assert!(
+        joined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&joined.stderr)
+    );
+    assert_eq!(joined.stdout, b"from container\n");
+    assert!(
+        exec(
+            second_id,
+            &["/bin/sh", "-c", "test ! -e /tmp/crabber-exec-probe"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        exec(first_id, &["/bin/sh", "-c", "exit 7"]).status.code(),
+        Some(7)
+    );
+
     // `Child::wait` closes stdin, so each foreground shell receives eof and exits.
     assert!(first.wait().unwrap().success());
     let after = ps(dir.path());
     assert_eq!(after.lines().count(), 2, "{after}");
     assert_eq!(after.lines().nth(1), Some(survivor));
-    assert!(second.wait().unwrap().success());
+    let named = exec("same-host", &["/bin/echo", "two words"]);
+    assert!(
+        named.status.success(),
+        "{}",
+        String::from_utf8_lossy(&named.stderr)
+    );
+    assert_eq!(named.stdout, b"two words\n");
+    let ready_path = dir.path().join("exec-ready");
+    let mut exec_session = crabber(dir.path())
+        .args([
+            "exec",
+            second_id,
+            "/bin/sh",
+            "-c",
+            "echo ready; exec sleep 30",
+        ])
+        .stdout(fs::File::create(&ready_path).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&ready_path).unwrap() != "ready\n" {
+        assert!(
+            exec_session.try_wait().unwrap().is_none(),
+            "exec stopped before it was ready"
+        );
+        assert!(Instant::now() < deadline, "exec did not become ready");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Keep the shell's input open so it can't exit on EOF when the launcher is reaped.
+    let shell_input = second.stdin.take().unwrap();
+    second.kill().unwrap();
+    second.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let status = exec_session.try_wait().unwrap();
+        if status.is_some() || Instant::now() >= deadline {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    drop(shell_input);
+    if status.is_none() {
+        exec_session.kill().unwrap();
+        exec_session.wait().unwrap();
+    }
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(137),
+        "exec must stop when its container launcher dies"
+    );
     assert_eq!(ps(dir.path()), "No running containers.\n");
 
     let failed = crabber(dir.path())

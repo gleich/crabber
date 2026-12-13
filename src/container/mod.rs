@@ -1,7 +1,10 @@
 /*
 Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tree/main
 */
+mod exec;
 mod mounts;
+
+pub use self::exec::exec;
 
 use std::{
     convert::Infallible,
@@ -90,7 +93,7 @@ pub fn spawn(config: &Config, mode: RunMode, mounts: &[String]) -> Result<u8> {
             };
             let started = container.start(parent_handshake, &state_dir, config);
             // even on startup or bookkeeping failure the parent must reap the child.
-            let waited = container.wait();
+            let waited = wait_for_child(child);
             let cleaned = container.cleanup();
             started?;
             let status = waited?;
@@ -123,25 +126,6 @@ impl Container {
         Ok(())
     }
 
-    fn wait(&self) -> Result<u8> {
-        loop {
-            match waitpid(self.pid, None) {
-                Ok(done @ WaitStatus::Exited(_, code)) => {
-                    info!("container process exited with {:?}", done);
-                    return Ok(code as u8);
-                }
-                Ok(done @ WaitStatus::Signaled(_, signal, _)) => {
-                    info!("container process exited with {:?}", done);
-                    return Ok(128 + signal as u8);
-                }
-                Ok(_) | Err(Errno::EINTR) => continue,
-                Err(err) => {
-                    return Err(err).context("failed while waiting for container process");
-                }
-            }
-        }
-    }
-
     fn cleanup(self) -> Result<()> {
         let unregistered = record::unregister(self.record);
         if let Some(cg) = self.cgroup {
@@ -150,6 +134,33 @@ impl Container {
         }
         unregistered
     }
+}
+
+fn wait_for_child(pid: Pid) -> Result<u8> {
+    loop {
+        match waitpid(pid, None) {
+            Ok(done @ WaitStatus::Exited(_, code)) => {
+                info!("container process exited with {:?}", done);
+                return Ok(code as u8);
+            }
+            Ok(done @ WaitStatus::Signaled(_, signal, _)) => {
+                info!("container process exited with {:?}", done);
+                return Ok(128 + signal as u8);
+            }
+            Ok(_) | Err(Errno::EINTR) => continue,
+            Err(err) => return Err(err).context("failed while waiting for container process"),
+        }
+    }
+}
+
+fn cgroup_name(pid: Pid) -> String {
+    format!("crabber-{pid}")
+}
+
+fn attach_to_cgroup(cgroup: &Cgroup, pid: Pid) -> Result<()> {
+    cgroup
+        .add_task_by_tgid(CgroupPid::from(pid.as_raw() as u64))
+        .context("failed to assign process to container cgroup")
 }
 
 /// configures a cgroup with optional memory, cpu, and pid limits and attaches the child process.
@@ -163,7 +174,7 @@ fn setup_cgroup(child_pid: Pid, config: &Config) -> Result<Option<Cgroup>> {
     }
 
     let hier = hierarchies::auto();
-    let name = format!("crabber-{child_pid}");
+    let name = cgroup_name(child_pid);
     let mut builder = CgroupBuilder::new(&name);
 
     if let Some(mem_mb) = config.memory_limit_mb {
@@ -199,8 +210,12 @@ fn setup_cgroup(child_pid: Pid, config: &Config) -> Result<Option<Cgroup>> {
         .build(hier)
         .context("failed to build cgroup (ensure root privileges or a delegated cgroup slice)")?;
 
-    cg.add_task(CgroupPid::from(child_pid.as_raw() as u64))
-        .context("failed to assign container process to cgroup")?;
+    if let Err(err) = attach_to_cgroup(&cg, child_pid) {
+        if let Err(cleanup) = cg.delete() {
+            tracing::warn!(%cleanup, "failed to delete unassigned container cgroup");
+        }
+        return Err(err);
+    }
 
     Ok(Some(cg))
 }

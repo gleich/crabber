@@ -18,3 +18,4 @@ nix = { version = "0.31.3", features = ["fs", "mount", "sched", "process", "user
 cgroups-rs = "0.5.1"
 tempfile = "3.27.0"
 dirs = "7.0.0"
+rustix = { version = "1.1.6", features = ["event", "process"] }
