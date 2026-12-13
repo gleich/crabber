@@ -24,9 +24,28 @@ pub struct Config {
     pub args: Vec<String>,
     #[serde(default)]
     pub environment_variables: HashMap<String, String>,
+    #[serde(default)]
+    pub mounts: Vec<String>,
     pub memory_limit_mb: Option<u64>,
     pub cpu_limit_percent: Option<u64>,
     pub max_pids: Option<i64>,
+}
+
+impl Config {
+    pub fn new(args: &cli::Args) -> Result<Self> {
+        let path = &args.filepath;
+        let contents = fs::read_to_string(path).context(format!("reading from {}", path))?;
+        let mut config: Config = toml::from_str(&contents).context("parsing toml")?;
+
+        // Merge any CLI -v flags onto the TOML mounts (no-op if none were passed)
+        config.mounts.extend(args.mounts.iter().cloned());
+
+        info!("loaded configuration from {}", path);
+        Ok(config)
+    }
+
+    info!("loaded configuration from {}", path.display());
+    Ok(config)
 }
 
 fn read(args: &cli::Args) -> Result<Config> {

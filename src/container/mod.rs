@@ -1,8 +1,8 @@
-use std::{
-    ffi::CString,
-    fs,
-    path::{Path, PathBuf},
-};
+/*
+Credit: Code partly adapted from https://github.com/CarloQuick/container-talk/tree/main
+*/
+mod mounts;
+use mounts::{MountSession, MountSpec};
 
 use anyhow::{Context, Result};
 use cgroups_rs::{
@@ -10,8 +10,6 @@ use cgroups_rs::{
     fs::{Cgroup, MaxValue, cgroup_builder::CgroupBuilder, hierarchies},
 };
 use nix::{
-    errno::Errno,
-    mount::{MsFlags, mount},
     sched::{CloneFlags, unshare},
     sys::wait::{WaitStatus, waitpid},
     unistd::{ForkResult, Pid, chroot, execvp, fork, getgid, getuid, sethostname},
@@ -152,7 +150,7 @@ fn setup_cgroup(child_pid: Pid) -> Result<Option<Cgroup>> {
         info!("configured cgroup CPU limit: {}%", cpu_pct);
     }
 
-    if let Some(pids) = CONFIG.max_pids {
+    if let Some(pids) = config.max_pids {
         builder = builder
             .pid()
             .maximum_number_of_processes(MaxValue::Value(pids))
@@ -181,17 +179,19 @@ fn run_container() -> Result<()> {
     unshare(CloneFlags::CLONE_NEWNS).context("failed to isolate mount namespace")?;
     info!("created mount namespace");
 
-    // bind the rootfs onto itself so it becomes a mount point
-    let rootfs = CONFIG.root_filesystem.as_path();
-    mount(
-        Some(rootfs),
-        rootfs,
-        None::<&str>,
-        MsFlags::MS_BIND,
-        None::<&str>,
-    )
-    .context("failed to mount rootfs")?;
-    info!("bind mounted {}", rootfs.display());
+    let mut session = MountSession::new(&config.root_filesystem, &config.container_path)?;
+
+    // Mount standard virtual filesystems (/proc, /tmp, /dev)
+    session.apply_all(&MountSpec::standard_container_mounts())?;
+
+    // Apply custom bind mounts from TOML or CLI (if any)
+    for raw_spec in &config.mounts {
+        let spec: MountSpec = raw_spec.parse()?;
+        session.apply_one(&spec)?;
+    }
+
+    // Save mounts so they don't disappear when `session` is dropped
+    session.commit();
 
     // change the root directory of the process
     chroot(rootfs).context("failed to change the root dir")?;
