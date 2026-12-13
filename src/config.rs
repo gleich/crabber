@@ -1,27 +1,22 @@
-use std::{collections::HashMap, fs, path::PathBuf, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, Ok, Result, bail};
-use clap::Parser;
+use anyhow::{Context, Result, ensure};
+use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::cli;
+static CONFIG: OnceCell<Config> = OnceCell::new();
 
-pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
-    let args = cli::Args::parse();
-    read(&args).unwrap_or_else(|err| {
-        eprintln!("failed to read configuration file: {err:#}");
-        std::process::exit(1);
-    })
-});
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub name: String,
     pub root_filesystem: PathBuf,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
+    #[serde(flatten)]
+    pub invocation: Invocation,
     #[serde(default)]
     pub environment_variables: HashMap<String, String>,
     pub memory_limit_mb: Option<u64>,
@@ -29,17 +24,47 @@ pub struct Config {
     pub max_pids: Option<i64>,
 }
 
-fn read(args: &cli::Args) -> Result<Config> {
-    let path = &args.config;
-    let contents = fs::read_to_string(path).context(format!("reading from {}", path.display()))?;
-    let config: Config = toml::from_str(&contents).context("parsing toml")?;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Invocation {
+    #[serde(rename = "command")]
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
 
-    // validating
-    let rootfs = &config.root_filesystem;
-    if !rootfs.exists() {
-        bail!("{} (root_filesystem) doesn't exist", rootfs.display());
+impl Invocation {
+    pub fn from_argv(argv: Vec<String>) -> Option<Self> {
+        let mut args = argv.into_iter();
+        Some(Self {
+            program: args.next()?,
+            args: args.collect(),
+        })
     }
 
-    info!("loaded configuration from {}", path.display());
-    Ok(config)
+    pub fn shell(args: Vec<String>) -> Self {
+        Self {
+            program: "/bin/sh".to_owned(),
+            args,
+        }
+    }
+}
+
+impl Config {
+    pub fn global(path: Option<&Path>) -> Result<&'static Self> {
+        CONFIG.get_or_try_init(|| Self::read(path.unwrap_or(Path::new("crabber.toml"))))
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let config: Self = toml::from_str(&contents)
+            .with_context(|| format!("parsing {}", path.display()))?;
+        ensure!(
+            config.root_filesystem.is_dir(),
+            "{} (root_filesystem) must be a directory",
+            config.root_filesystem.display()
+        );
+        info!("loaded configuration from {}", path.display());
+        Ok(config)
+    }
 }

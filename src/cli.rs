@@ -1,16 +1,38 @@
-use std::{path::PathBuf, sync::LazyLock};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tracing::{Level, info};
 
-use crate::{config::CONFIG, container, record};
+use crate::{
+    config::{Config, Invocation},
+    container::{self, Environment},
+    image::{self, BuildSource},
+    record,
+};
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// run a crabber container
-    Run,
-    /// list this running crabber containers
+    /// Build an image from a Dockerfile or from --config
+    Build {
+        /// Build recipe (defaults to Dockerfile)
+        recipe: Option<PathBuf>,
+        /// Destination tar archive
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Run an image, or start a container from --config when no image is supplied
+    Run {
+        /// Image tar archive
+        image: Option<PathBuf>,
+        /// Override the image's default command and arguments
+        #[arg(value_name = "COMMAND", trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// List running crabber containers
     Ps,
 }
 
@@ -24,12 +46,12 @@ pub struct Args {
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// relative path to the configuration file
-    #[arg(short, long, default_value = "crabber.toml")]
-    pub config: PathBuf,
+    /// Container configuration file (defaults to crabber.toml for run without an image)
+    #[arg(short, long, global = true)]
+    pub config: Option<PathBuf>,
 }
 
-pub fn run() -> Result<()> {
+pub fn run() -> Result<ExitCode> {
     let args = Args::parse();
     let log_level = if args.verbose {
         Level::TRACE
@@ -39,15 +61,33 @@ pub fn run() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(log_level).init();
 
     info!("done starting up program");
-    println!("verbose? {}", args.verbose);
 
     match args.command {
-        Command::Run => {
-            LazyLock::force(&CONFIG);
-            container::spawn().context("failed to spawn container")?;
-            info!("exiting program");
-            Ok(())
+        Command::Build { recipe, output } => {
+            let source = match (recipe.as_deref(), args.config.as_deref()) {
+                (Some(_), Some(_)) => bail!("specify either a build recipe or --config"),
+                (None, Some(path)) => BuildSource::Config(Config::global(Some(path))?),
+                (recipe, None) => BuildSource::Recipe(recipe.unwrap_or(Path::new("Dockerfile"))),
+            };
+            image::build(source, &output)?;
+            println!("{}", output.display());
+            Ok(ExitCode::SUCCESS)
         }
-        Command::Ps => record::list_running(),
+        Command::Run { image, command } => {
+            let status = match (image.as_deref(), args.config.as_deref()) {
+                (Some(_), Some(_)) => bail!("an image supplies its own configuration"),
+                (Some(path), None) => image::run(path, Invocation::from_argv(command))?,
+                (None, path) => {
+                    let config = Config::global(path)?;
+                    container::spawn(config, Environment::Inherit)
+                        .context("failed to spawn container")?
+                }
+            };
+            Ok(ExitCode::from(status))
+        }
+        Command::Ps => {
+            record::list_running()?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }

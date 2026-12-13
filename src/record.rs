@@ -10,7 +10,7 @@ use nix::unistd::{Pid, getuid};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::config::CONFIG;
+use crate::config::Config;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -91,7 +91,7 @@ fn parse_stat(stat: &[u8]) -> Result<Option<u64>> {
     Ok(Some(start.parse()?))
 }
 
-pub fn register(dir: &Path, pid: Pid) -> Result<Option<PathBuf>> {
+pub fn register(dir: &Path, pid: Pid, config: &Config) -> Result<Option<PathBuf>> {
     let vm_pid = pid.as_raw();
     let Some(start_ticks) = live_start_ticks(vm_pid)? else {
         return Ok(None);
@@ -99,9 +99,9 @@ pub fn register(dir: &Path, pid: Pid) -> Result<Option<PathBuf>> {
     let record = Record {
         vm_pid,
         start_ticks,
-        hostname: CONFIG.name.clone(),
-        command: CONFIG.command.clone(),
-        args: CONFIG.args.clone(),
+        hostname: config.name.clone(),
+        command: config.invocation.program.clone(),
+        args: config.invocation.args.clone(),
     };
     let path = dir.join(format!("{}.toml", record.id()));
     let mut temp = NamedTempFile::new_in(dir)?;
