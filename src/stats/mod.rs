@@ -31,46 +31,46 @@ struct Usage {
     tasks: u64,
 }
 
-trait MetricsProvider: Sync {
+trait MetricsProvider {
     fn sample(&self, pid: i32) -> Result<Usage>;
 }
 
-// Each refresh owns its providers. Workers borrow records and return results in ps order.
-fn sample_all(
-    records: &[Record],
-    primary: &dyn MetricsProvider,
-    fallback: &dyn MetricsProvider,
-) -> Vec<Result<Usage>> {
-    let sample = |chunk: &[Record]| {
-        chunk
-            .iter()
-            .map(|record| {
-                primary
-                    .sample(record.vm_pid)
-                    .or_else(|_| fallback.sample(record.vm_pid))
-            })
-            .collect::<Vec<_>>()
-    };
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(8);
-    if records.len() < 2 || workers == 1 {
-        return sample(records);
-    }
+fn sample_all(records: &[Record], procfs: &linux::Procfs, quiet: bool) -> Vec<Result<Usage>> {
     thread::scope(|scope| {
-        let jobs: Vec<_> = records
-            .chunks(records.len().div_ceil(workers))
-            .map(|chunk| scope.spawn(move || sample(chunk)))
-            .collect();
-        jobs.into_iter()
-            .flat_map(|job| job.join().unwrap())
-            .collect()
+        let mut jobs = Vec::new();
+        for record in records {
+            jobs.push(scope.spawn(|| linux::sample(record.vm_pid, procfs, quiet)));
+        }
+
+        // Join in the same order as ps, even if a later container finishes first.
+        let mut samples = Vec::new();
+        for job in jobs {
+            samples.push(job.join().expect("stats thread panicked"));
+        }
+        samples
     })
+}
+
+struct CpuSample {
+    time: Instant,
+    cpu: Duration,
+}
+
+impl CpuSample {
+    fn percent_since(&self, previous: Option<&CpuSample>) -> Option<f64> {
+        let previous = previous?;
+        let elapsed = self.time.duration_since(previous.time);
+        if elapsed.is_zero() {
+            return None;
+        }
+        let used = self.cpu.checked_sub(previous.cpu)?;
+        Some(100.0 * used.as_secs_f64() / elapsed.as_secs_f64())
+    }
 }
 
 #[derive(Default)]
 struct History {
-    points: VecDeque<(Instant, Duration)>,
+    points: VecDeque<CpuSample>,
     source: Option<Source>,
 }
 
@@ -78,23 +78,23 @@ impl History {
     /// Return the last interval and a time-weighted average over up to five intervals.
     fn update(&mut self, now: Instant, usage: &Usage) -> (Option<f64>, Option<f64>) {
         const WINDOW: usize = 5;
-        if self.source != Some(usage.source)
-            || self.points.back().is_some_and(|&(_, cpu)| usage.cpu < cpu)
-        {
+        let sample = CpuSample {
+            time: now,
+            cpu: usage.cpu,
+        };
+        // Switching counters or losing a process can reset the cumulative CPU time.
+        let reset = self.points.back().is_some_and(|last| sample.cpu < last.cpu);
+        if self.source != Some(usage.source) || reset {
             self.points.clear();
         }
         self.source = Some(usage.source);
-        let percent = |&(time, cpu): &(Instant, Duration)| {
-            let elapsed = now.duration_since(time);
-            (!elapsed.is_zero())
-                .then(|| 100.0 * (usage.cpu - cpu).as_secs_f64() / elapsed.as_secs_f64())
-        };
-        let current = self.points.back().and_then(percent);
-        let average = self.points.front().and_then(percent);
+
+        let current = sample.percent_since(self.points.back());
+        let average = sample.percent_since(self.points.front());
         if self.points.len() == WINDOW {
             self.points.pop_front();
         }
-        self.points.push_back((now, usage.cpu));
+        self.points.push_back(sample);
         (current, average)
     }
 }
@@ -129,12 +129,36 @@ fn percent(value: Option<f64>) -> String {
 
 type Histories = HashMap<String, History>;
 
+// A snapshot needs an initial CPU reading. Only report warnings on the displayed sample.
+fn start_history(records: &[Record], histories: &mut Histories) -> Result<()> {
+    let procfs = linux::Procfs::new()?;
+    let initial = sample_all(records, &procfs, true);
+    let now = Instant::now();
+    for (record, sample) in records.iter().zip(initial) {
+        if let Ok(usage) = sample {
+            histories
+                .entry(record.id())
+                .or_default()
+                .update(now, &usage);
+        }
+    }
+    Ok(())
+}
+
 fn frame(records: &[Record], histories: &mut Histories) -> Result<String> {
-    let samples = sample_all(records, &linux::CgroupV2, &linux::Procfs::default());
+    if records.is_empty() {
+        histories.clear();
+        return Ok("No running containers.\n".to_owned());
+    }
+    // All sampling threads share a single scan of /proc for this refresh.
+    let procfs = linux::Procfs::new()?;
+    let samples = sample_all(records, &procfs, false);
     let now = Instant::now();
     let since_boot = Duration::try_from(clock_gettime(ClockId::Boottime))?;
     let mut next = Histories::new();
     let mut rows = Vec::new();
+    let mut ids = "ID".len();
+    let mut names = "NAME".len();
     for (record, sample) in records.iter().zip(samples) {
         // The container may have exited since the registry scan.
         if !record.is_live()? {
@@ -165,17 +189,14 @@ fn frame(records: &[Record], histories: &mut Histories) -> Result<String> {
             }
             Err(err) => format!("metrics unavailable: {err}"),
         };
+        ids = ids.max(id.len());
+        names = names.max(name.chars().count());
         rows.push((id, name, metrics));
     }
     *histories = next;
     if rows.is_empty() {
         return Ok("No running containers.\n".to_owned());
     }
-    let ids = rows.iter().map(|(id, _, _)| id.len()).fold(2, usize::max);
-    let names = rows
-        .iter()
-        .map(|(_, name, _)| name.chars().count())
-        .fold(4, usize::max);
     let mut table = format!(
         "{:<ids$}  {:<names$}  {:>6} {:>6}  {:<20} {:>4}  {:>8}  SOURCE\n",
         "ID", "NAME", "CPU", "AVG", "MEMORY / LIMIT", "PIDS", "UPTIME"
@@ -198,8 +219,7 @@ pub fn run(selector: Option<&str>, no_stream: bool, interval: Duration) -> Resul
             None => &record::running_containers()?,
         };
         if no_stream && !records.is_empty() {
-            // A snapshot still needs two readings to measure CPU consumption.
-            frame(records, &mut histories)?;
+            start_history(records, &mut histories)?;
             thread::sleep(Duration::from_millis(250));
         }
         let table = frame(records, &mut histories)?;

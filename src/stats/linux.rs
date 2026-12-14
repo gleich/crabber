@@ -1,45 +1,59 @@
-use std::{
-    collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::Path, sync::OnceLock,
-    time::Duration,
-};
+use std::{collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use nix::unistd::Pid;
 use rustix::param::{clock_ticks_per_second, page_size};
 
 use super::{MetricsProvider, Source, Usage};
 use crate::{container::cgroup_name, record};
 
-pub struct CgroupV2;
+struct CgroupV2;
+
+pub fn sample(pid: i32, procfs: &impl MetricsProvider, quiet: bool) -> Result<Usage> {
+    match cgroup_usage(pid) {
+        Ok(Some(usage)) => return Ok(usage),
+        Ok(None) => (), // Containers without limits don't get their own cgroup.
+        Err(err) => {
+            if !quiet {
+                eprintln!("Could not read cgroup for PID {pid}: {err:#}. Using /proc instead.");
+            }
+        }
+    }
+    procfs.sample(pid)
+}
+
+fn cgroup_usage(pid: i32) -> Result<Option<Usage>> {
+    // Never charge a shared login session or the VM's root cgroup to a container.
+    let expected = format!("0::/{}", cgroup_name(Pid::from_raw(pid)));
+    let membership = match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !membership.lines().any(|line| line == expected) {
+        return Ok(None);
+    }
+    Ok(Some(CgroupV2.sample(pid)?))
+}
 
 impl MetricsProvider for CgroupV2 {
     fn sample(&self, pid: i32) -> Result<Usage> {
         let name = cgroup_name(Pid::from_raw(pid));
-        let membership = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-        // Never charge a shared login session or the VM's root cgroup to a container.
-        ensure!(
-            membership
-                .lines()
-                .any(|line| line.strip_prefix("0::/") == Some(&name)),
-            "no dedicated cgroup"
-        );
         read_cgroup(&Path::new("/sys/fs/cgroup").join(name))
     }
 }
 
 fn read_cgroup(dir: &Path) -> Result<Usage> {
     let cpu = fs::read_to_string(dir.join("cpu.stat"))?;
-    let micros = cpu
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            match fields.next()? {
-                "usage_usec" => fields.next(),
-                _ => None,
-            }
-        })
-        .context("missing usage_usec")?
-        .parse()?;
+    let mut micros = None;
+    for line in cpu.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("usage_usec") {
+            micros = fields.next();
+            break;
+        }
+    }
+    let micros = micros.context("missing usage_usec")?.parse()?;
     let limit = fs::read_to_string(dir.join("memory.max"))?;
     Ok(Usage {
         source: Source::Cgroup,
@@ -57,28 +71,34 @@ fn read_cgroup(dir: &Path) -> Result<Usage> {
     })
 }
 
-/// Processes started by exec share the PID namespace but aren't children of PID 1.
-/// Build the namespace index at most once per refresh, shared by all workers.
-#[derive(Default)]
+/// Commands started by exec share a PID namespace with the shell but have a different parent.
 pub struct Procfs {
-    namespaces: OnceLock<io::Result<HashMap<u64, Vec<i32>>>>,
+    namespaces: HashMap<u64, Vec<i32>>,
+    host_namespace: u64,
 }
 
 fn namespace(pid: i32) -> io::Result<u64> {
     Ok(fs::metadata(format!("/proc/{pid}/ns/pid"))?.ino())
 }
 
-fn index_namespaces() -> io::Result<HashMap<u64, Vec<i32>>> {
-    let mut index = HashMap::new();
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        if let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>()
-            && let Ok(ns) = namespace(pid)
-        {
-            index.entry(ns).or_insert_with(Vec::new).push(pid);
+impl Procfs {
+    pub fn new() -> Result<Self> {
+        let mut namespaces: HashMap<u64, Vec<i32>> = HashMap::new();
+        let host_namespace = fs::metadata("/proc/self/ns/pid")?.ino();
+        for entry in fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            let Ok(pid) = name.to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            if let Ok(ns) = namespace(pid) {
+                namespaces.entry(ns).or_default().push(pid);
+            }
         }
+        Ok(Self {
+            namespaces,
+            host_namespace,
+        })
     }
-    Ok(index)
 }
 
 impl MetricsProvider for Procfs {
@@ -86,25 +106,28 @@ impl MetricsProvider for Procfs {
         let mut total = process_usage(&fs::read(format!("/proc/{pid}/stat"))?)?;
         let ns = namespace(pid)?;
         // A record outside a private namespace must never report the entire host.
-        if ns != fs::metadata("/proc/self/ns/pid")?.ino() {
-            let index = self
-                .namespaces
-                .get_or_init(index_namespaces)
-                .as_ref()
-                .map_err(|err| anyhow::anyhow!("listing /proc: {err}"))?;
-            for &other in index.get(&ns).into_iter().flatten() {
-                if other == pid {
-                    continue;
-                }
-                // Short-lived tasks can disappear (or their PID can be reused) mid-scan.
-                if let Ok(stat) = fs::read(format!("/proc/{other}/stat"))
-                    && namespace(other).ok() == Some(ns)
-                    && let Ok(usage) = process_usage(&stat)
-                {
-                    total.cpu += usage.cpu;
-                    total.memory += usage.memory;
-                    total.tasks += usage.tasks;
-                }
+        if ns == self.host_namespace {
+            return Ok(total);
+        }
+        let Some(pids) = self.namespaces.get(&ns) else {
+            return Ok(total);
+        };
+
+        for &other in pids {
+            if other == pid {
+                continue;
+            }
+            // Processes can exit and PIDs can be reused during the scan.
+            let Ok(stat) = fs::read(format!("/proc/{other}/stat")) else {
+                continue;
+            };
+            if namespace(other).ok() != Some(ns) {
+                continue;
+            }
+            if let Ok(usage) = process_usage(&stat) {
+                total.cpu += usage.cpu;
+                total.memory += usage.memory;
+                total.tasks += usage.tasks;
             }
         }
         Ok(total)
@@ -116,14 +139,11 @@ fn process_usage(stat: &[u8]) -> Result<Usage> {
     let mut fields = record::stat_fields(stat)?
         .context("process exited")?
         .skip(10);
-    let mut next = || -> Result<u64> {
-        Ok(fields
-            .next()
-            .context("missing process statistic")?
-            .parse()?)
-    };
     // Fields 14..=17 include reaped children so their work survives a shell's wait().
-    let ticks = next()? + next()? + next()? + next()?;
+    let mut ticks = 0_u64;
+    for _ in 14..=17 {
+        ticks += fields.next().context("missing CPU time")?.parse::<u64>()?;
+    }
     let tasks = fields.nth(2).context("missing thread count")?.parse()?; // 20
     let pages: u64 = fields.nth(3).context("missing RSS")?.parse()?; // 24
     Ok(Usage {
