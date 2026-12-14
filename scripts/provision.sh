@@ -46,6 +46,34 @@ echo 'kernel.apparmor_restrict_unprivileged_userns = 0' |
 	sudo tee /etc/sysctl.d/60-crabber-userns.conf >/dev/null
 sudo sysctl -q -p /etc/sysctl.d/60-crabber-userns.conf
 
+# crabber creates container cgroups at the cgroup root, so the VM user needs to own it.
+# the ubuntu user already has passwordless sudo, so this grants nothing it couldn't already do.
+sudo tee /etc/systemd/system/crabber-cgroup.service >/dev/null <<EOF
+[Unit]
+Description=Let $(id -un) create crabber container cgroups
+
+[Service]
+Type=oneshot
+ExecStart=chown $(id -un) /sys/fs/cgroup /sys/fs/cgroup/cgroup.procs
+ExecStart=chmod u+w /sys/fs/cgroup
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now crabber-cgroup.service
+
 sudo unshare --mount --pid --fork --mount-proc sh -c 'test "$$" -eq 1'
 unshare --user --map-root-user true
+check_cgroup=/sys/fs/cgroup/crabber-setup-check
+mkdir -p "$check_cgroup"
+sh -c "echo \$\$ >$check_cgroup/cgroup.procs"
+controllers=$(cat "$check_cgroup/cgroup.controllers")
+rmdir "$check_cgroup"
+for controller in cpu memory pids; do
+	if [[ " $controllers " != *" $controller "* ]]; then
+		echo "the $controller cgroup controller is not available" >&2
+		exit 1
+	fi
+done
 touch "$HOME/.crabber-ready"
