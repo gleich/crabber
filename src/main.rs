@@ -10,6 +10,7 @@ linux_only! {
     mod image;
     mod recipe;
     mod record;
+    mod stats;
 
     fn main() -> anyhow::Result<std::process::ExitCode> {
         cli::run()

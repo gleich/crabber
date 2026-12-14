@@ -16,13 +16,38 @@ fn crabber(dir: &Path) -> Command {
 }
 
 fn ps(dir: &Path) -> String {
-    let output = crabber(dir).arg("ps").output().unwrap();
+    output(crabber(dir).arg("ps"))
+}
+
+fn stats(dir: &Path, selector: Option<&str>) -> String {
+    output(crabber(dir).args(["stats", "--no-stream"]).args(selector))
+}
+
+fn output(cmd: &mut Command) -> String {
+    let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn stats_rejects_invalid_intervals_and_missing_containers() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["--interval", "0"][..],
+        &["--interval", "1", "--no-stream"],
+        &["missing", "--no-stream"],
+    ] {
+        let output = crabber(dir.path())
+            .arg("stats")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+    }
 }
 
 #[test]
@@ -54,6 +79,7 @@ fn lists_without_config_and_ignores_reused_pids_and_partial_records() {
     let partial = registry.join("pending.tmp");
     fs::write(&partial, record(ticks)).unwrap();
     assert_eq!(ps(dir.path()), empty);
+    assert_eq!(stats(dir.path(), None), empty);
     let stale = crabber(dir.path())
         .args(["exec", "test-shell", "/bin/sh"])
         .output()
@@ -66,6 +92,16 @@ fn lists_without_config_and_ignores_reused_pids_and_partial_records() {
     assert_eq!(list.lines().count(), 2, "{list}");
     assert!(list.contains(&format!("{pid}-{ticks}")));
     assert!(list.contains("test-shell") && list.contains(r#"/bin/sh "two words""#));
+
+    let snapshot = stats(dir.path(), Some("test-shell"));
+    assert_eq!(snapshot.lines().count(), 2, "{snapshot}");
+    assert!(!snapshot.contains('\x1b'));
+    let row = snapshot.lines().nth(1).unwrap();
+    assert!(row.starts_with(&format!("{pid}-{ticks} ")));
+    assert!(
+        row.contains("test-shell") && row.contains('%') && row.ends_with("proc"),
+        "{row}"
+    );
 }
 
 #[test]
@@ -138,6 +174,21 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         "{error}"
     );
     assert!(error.contains(first_id) && error.contains(second_id));
+    let ambiguous = crabber(dir.path())
+        .args(["stats", "--no-stream", "same-host"])
+        .output()
+        .unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("multiple running containers"));
+    let snapshot = stats(dir.path(), None);
+    let ids = |table: &str| {
+        table
+            .lines()
+            .skip(1)
+            .map(|row| row.split_whitespace().next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&snapshot), ids(&both));
 
     let joined = exec(
         first_id,
@@ -199,6 +250,12 @@ fn tracks_two_shells_independently_and_skips_failed_startup() {
         assert!(Instant::now() < deadline, "exec did not become ready");
         thread::sleep(Duration::from_millis(20));
     }
+
+    // exec's process has a different host parent but shares the shell's PID namespace.
+    let snapshot = stats(dir.path(), Some(second_id));
+    let row = snapshot.lines().nth(1).unwrap();
+    assert!(row.starts_with(second_id) && row.ends_with("proc"), "{row}");
+    assert_eq!(row.split_whitespace().rev().nth(2), Some("2"), "{row}");
 
     // Keep the shell's input open so it can't exit on EOF when the launcher is reaped.
     let shell_input = second.stdin.take().unwrap();

@@ -11,7 +11,7 @@ use crate::{
     config::{Config, Invocation},
     container::{self, RunMode},
     image::{self, BuildSource},
-    record,
+    record, stats,
 };
 
 #[derive(Subcommand, Debug)]
@@ -34,6 +34,22 @@ pub enum Command {
     },
     /// List running crabber containers
     Ps,
+    /// Monitor CPU, memory, tasks and uptime of running containers
+    Stats {
+        /// Container ID or unique name from crabber ps (defaults to all)
+        container: Option<String>,
+        /// Print a single snapshot and exit
+        #[arg(long)]
+        no_stream: bool,
+        /// Seconds between live updates (at least 1)
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::value_parser!(u64).range(1..),
+            conflicts_with = "no_stream"
+        )]
+        interval: u64,
+    },
     /// Run a command in a running container
     Exec {
         /// Container ID or name from crabber ps
@@ -113,6 +129,22 @@ pub fn run() -> Result<ExitCode> {
         }
         Command::Ps => {
             record::list_running()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Stats {
+            container,
+            no_stream,
+            interval,
+        } => {
+            ensure!(
+                args.config.is_none() && args.mounts.is_empty(),
+                "stats reads running containers and does not accept --config or --mount"
+            );
+            stats::run(
+                container.as_deref(),
+                no_stream,
+                std::time::Duration::from_secs(interval),
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Exec {

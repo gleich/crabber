@@ -153,7 +153,7 @@ fn wait_for_child(pid: Pid) -> Result<u8> {
     }
 }
 
-fn cgroup_name(pid: Pid) -> String {
+pub(crate) fn cgroup_name(pid: Pid) -> String {
     format!("crabber-{pid}")
 }
 

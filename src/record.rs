@@ -17,12 +17,16 @@ pub struct Record {
     pub vm_pid: i32,
     pub start_ticks: u64,
     pub launcher_pid: Option<i32>,
-    hostname: String,
+    pub hostname: String,
     #[serde(flatten)]
     invocation: Invocation,
 }
 
 impl Record {
+    pub fn is_live(&self) -> Result<bool> {
+        Ok(live_start_ticks(self.vm_pid)? == Some(self.start_ticks))
+    }
+
     pub fn id(&self) -> String {
         format!("{}-{}", self.vm_pid, self.start_ticks)
     }
@@ -89,7 +93,7 @@ pub struct ProcessStat {
     pub start_ticks: u64,
 }
 
-pub fn parse_stat(stat: &[u8]) -> Result<Option<ProcessStat>> {
+pub fn stat_fields(stat: &[u8]) -> Result<Option<std::str::SplitAsciiWhitespace<'_>>> {
     // field 2 is a parenthesized process name and can contain spaces, ')' or non-utf-8.
     let end = stat
         .iter()
@@ -100,6 +104,13 @@ pub fn parse_stat(stat: &[u8]) -> Result<Option<ProcessStat>> {
     if matches!(state, "Z" | "X" | "x") {
         return Ok(None);
     }
+    Ok(Some(fields)) // starts at field 4 (parent PID)
+}
+
+pub fn parse_stat(stat: &[u8]) -> Result<Option<ProcessStat>> {
+    let Some(mut fields) = stat_fields(stat)? else {
+        return Ok(None);
+    };
     let parent_pid = fields.next().context("missing parent PID")?.parse()?; // field 4
     let start_ticks = fields
         .nth(17)
@@ -156,11 +167,10 @@ fn read_live_record(entry: &fs::DirEntry) -> Result<Option<Record>> {
     };
     let record: Record = toml::from_str(&text)?;
     ensure!(record.vm_pid > 0, "invalid container PID");
-    let live = live_start_ticks(record.vm_pid)? == Some(record.start_ticks);
-    Ok(live.then_some(record))
+    Ok(record.is_live()?.then_some(record))
 }
 
-fn running_containers() -> Result<Vec<Record>> {
+pub fn running_containers() -> Result<Vec<Record>> {
     let dir = runtime_directory()?;
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
