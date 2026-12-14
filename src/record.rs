@@ -101,8 +101,14 @@ pub fn parse_stat(stat: &[u8]) -> Result<Option<ProcessStat>> {
         return Ok(None);
     }
     let parent_pid = fields.next().context("missing parent PID")?.parse()?; // field 4
-    let start_ticks = fields.nth(17).context("missing process start time")?.parse()?; // field 22
-    Ok(Some(ProcessStat { parent_pid, start_ticks }))
+    let start_ticks = fields
+        .nth(17)
+        .context("missing process start time")?
+        .parse()?; // field 22
+    Ok(Some(ProcessStat {
+        parent_pid,
+        start_ticks,
+    }))
 }
 
 pub fn register(dir: &Path, pid: Pid, config: &Config) -> Result<Option<PathBuf>> {
@@ -183,7 +189,9 @@ pub fn find_running(id_or_name: &str) -> Result<Record> {
     if let Some(index) = records.iter().position(|record| record.id() == id_or_name) {
         return Ok(records.swap_remove(index));
     }
-    let mut matches = records.into_iter().filter(|record| record.hostname == id_or_name);
+    let mut matches = records
+        .into_iter()
+        .filter(|record| record.hostname == id_or_name);
     let Some(record) = matches.next() else {
         bail!("no running container matches {id_or_name:?}");
     };
@@ -193,7 +201,9 @@ pub fn find_running(id_or_name: &str) -> Result<Record> {
             .chain(matches.map(|record| record.id()))
             .collect::<Vec<_>>()
             .join(", ");
-        bail!("multiple running containers are named {id_or_name:?}; use an ID from crabber ps ({ids})");
+        bail!(
+            "multiple running containers are named {id_or_name:?}; use an ID from crabber ps ({ids})"
+        );
     }
     Ok(record)
 }
@@ -227,7 +237,10 @@ mod tests {
             b"351 (sh ) with \xff) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 3123 23";
         assert_eq!(
             parse_stat(stat).unwrap(),
-            Some(ProcessStat { parent_pid: 4, start_ticks: 3123 })
+            Some(ProcessStat {
+                parent_pid: 4,
+                start_ticks: 3123
+            })
         );
         assert!(parse_stat(b"351 (sh) S 4 5").is_err());
     }

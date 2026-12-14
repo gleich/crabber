@@ -115,7 +115,10 @@ pub fn run() -> Result<ExitCode> {
             record::list_running()?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Exec { container: id, command } => {
+        Command::Exec {
+            container: id,
+            command,
+        } => {
             ensure!(
                 args.config.is_none() && args.mounts.is_empty(),
                 "exec uses the running container's configuration and mounts"

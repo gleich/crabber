@@ -3,7 +3,10 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::Read,
-    os::{fd::OwnedFd, unix::{ffi::OsStrExt, process::CommandExt}},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, process::CommandExt},
+    },
     path::Path,
     process::Command,
 };
@@ -22,7 +25,11 @@ use rustix::{
     process::{Pid as ProcessId, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
 };
 
-use crate::{config::Invocation, handshake, record::{self, Record}};
+use crate::{
+    config::Invocation,
+    handshake,
+    record::{self, Record},
+};
 
 use super::{DEFAULT_PATH, attach_to_cgroup, cgroup_name, wait_for_child};
 
@@ -79,13 +86,22 @@ impl Target {
         let pid = Pid::from_raw(record.vm_pid);
         let directory_flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
         // Open everything relative to one proc directory so PID reuse can't retarget our lookups.
-        let proc = open(format!("/proc/{pid}").as_str(), directory_flags, Mode::empty())
-            .context("opening running container process")?;
+        let proc = open(
+            format!("/proc/{pid}").as_str(),
+            directory_flags,
+            Mode::empty(),
+        )
+        .context("opening running container process")?;
         let stat = record::parse_stat(&read_proc_entry(&proc, "stat")?)?
             .context("container is no longer running")?;
-        ensure!(stat.start_ticks == record.start_ticks, "container is no longer running");
         ensure!(
-            record.launcher_pid.map_or(stat.parent_pid > 1, |pid| pid == stat.parent_pid),
+            stat.start_ticks == record.start_ticks,
+            "container is no longer running"
+        );
+        ensure!(
+            record
+                .launcher_pid
+                .map_or(stat.parent_pid > 1, |pid| pid == stat.parent_pid),
             "container launcher is no longer running"
         );
         let init = open_pidfd(record.vm_pid).context("watching the container process")?;
@@ -97,7 +113,13 @@ impl Target {
             ("pid", CloneFlags::CLONE_NEWPID),
         ]
         .into_iter()
-        .map(|(name, flag)| Ok((name, flag, open_proc_entry(&proc, &format!("ns/{name}"), OFlag::O_RDONLY)?)))
+        .map(|(name, flag)| {
+            Ok((
+                name,
+                flag,
+                open_proc_entry(&proc, &format!("ns/{name}"), OFlag::O_RDONLY)?,
+            ))
+        })
         .collect::<Result<_>>()?;
         let root = open_proc_entry(&proc, "root", directory_flags)?;
         let environment = read_proc_entry(&proc, "environ")?;
@@ -113,7 +135,14 @@ impl Target {
             .filter_map(|line| line.splitn(3, ':').nth(2))
             .any(|path| Path::new(path).file_name() == Some(OsStr::new(&group)))
             .then(|| Cgroup::load(hierarchies::auto(), group));
-        Ok(Self { namespaces, init, launcher, root, environment, cgroup })
+        Ok(Self {
+            namespaces,
+            init,
+            launcher,
+            root,
+            environment,
+            cgroup,
+        })
     }
 
     fn supervise(&self, pid: Pid, parent: handshake::Parent) -> Result<bool> {
@@ -155,7 +184,8 @@ impl Target {
         chroot(".").context("setting the command's root directory")?;
         chdir("/").context("setting the command's working directory")?;
 
-        let environment = self.environment
+        let environment = self
+            .environment
             .split(|&byte| byte == 0)
             .filter_map(|entry| {
                 let equals = entry.iter().position(|&byte| byte == b'=')?;

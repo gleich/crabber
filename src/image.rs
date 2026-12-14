@@ -55,12 +55,20 @@ impl BuildProgress {
 
     fn advance(&mut self, message: impl fmt::Display) {
         self.step += 1;
-        let (accent, reset) = if self.color { ("\x1b[1;36m", "\x1b[0m") } else { ("", "") };
+        let (accent, reset) = if self.color {
+            ("\x1b[1;36m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
         eprintln!("{accent}[{}/{}]{reset} {message}", self.step, self.total);
     }
 
     fn finished(&self, output: &Path) {
-        eprintln!("Built {} in {:.2?}", output.display(), self.started.elapsed());
+        eprintln!(
+            "Built {} in {:.2?}",
+            output.display(),
+            self.started.elapsed()
+        );
     }
 }
 
