@@ -34,6 +34,14 @@ pub enum Command {
     },
     /// List running crabber containers
     Ps,
+    /// Run a command in a running container
+    Exec {
+        /// Container ID or name from crabber ps
+        container: String,
+        /// Command and arguments to run inside the container
+        #[arg(required = true, value_name = "COMMAND", trailing_var_arg = true)]
+        command: Vec<String>,
+    },
     #[command(hide = true)]
     RunBuildStep { step_config: PathBuf },
 }
@@ -106,6 +114,17 @@ pub fn run() -> Result<ExitCode> {
         Command::Ps => {
             record::list_running()?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Exec { container: id, command } => {
+            ensure!(
+                args.config.is_none() && args.mounts.is_empty(),
+                "exec uses the running container's configuration and mounts"
+            );
+            let invocation = Invocation::from_argv(command).context("specify a command to run")?;
+            let record = record::find_running(&id)?;
+            let status = container::exec(&record, &invocation)
+                .with_context(|| format!("running command in container {}", record.id()))?;
+            Ok(ExitCode::from(status))
         }
         Command::RunBuildStep { step_config } => {
             let config = Config::global(Some(&step_config))?;

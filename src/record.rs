@@ -5,25 +5,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
-use nix::unistd::{Pid, getuid};
+use anyhow::{Context, Result, bail, ensure};
+use nix::unistd::{Pid, getpid, getuid};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::config::Config;
+use crate::config::{Config, Invocation};
 
 #[derive(Deserialize, Serialize)]
-struct Record {
-    vm_pid: i32,
-    start_ticks: u64,
+pub struct Record {
+    pub vm_pid: i32,
+    pub start_ticks: u64,
+    pub launcher_pid: Option<i32>,
     hostname: String,
-    command: String,
-    args: Vec<String>,
+    #[serde(flatten)]
+    invocation: Invocation,
 }
 
 impl Record {
-    fn id(&self) -> String {
+    pub fn id(&self) -> String {
         format!("{}-{}", self.vm_pid, self.start_ticks)
+    }
+
+    fn filename(&self) -> String {
+        format!("{}.toml", self.id())
     }
 }
 
@@ -73,10 +78,18 @@ fn live_start_ticks(pid: i32) -> Result<Option<u64>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).context(path),
     };
-    parse_stat(&stat).with_context(|| format!("reading process identity from {path}"))
+    parse_stat(&stat)
+        .map(|stat| stat.map(|stat| stat.start_ticks))
+        .with_context(|| format!("reading process identity from {path}"))
 }
 
-fn parse_stat(stat: &[u8]) -> Result<Option<u64>> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProcessStat {
+    pub parent_pid: i32,
+    pub start_ticks: u64,
+}
+
+pub fn parse_stat(stat: &[u8]) -> Result<Option<ProcessStat>> {
     // field 2 is a parenthesized process name and can contain spaces, ')' or non-utf-8.
     let end = stat
         .iter()
@@ -87,8 +100,9 @@ fn parse_stat(stat: &[u8]) -> Result<Option<u64>> {
     if matches!(state, "Z" | "X" | "x") {
         return Ok(None);
     }
-    let start = fields.nth(18).context("missing process start time")?; // field 22
-    Ok(Some(start.parse()?))
+    let parent_pid = fields.next().context("missing parent PID")?.parse()?; // field 4
+    let start_ticks = fields.nth(17).context("missing process start time")?.parse()?; // field 22
+    Ok(Some(ProcessStat { parent_pid, start_ticks }))
 }
 
 pub fn register(dir: &Path, pid: Pid, config: &Config) -> Result<Option<PathBuf>> {
@@ -99,16 +113,20 @@ pub fn register(dir: &Path, pid: Pid, config: &Config) -> Result<Option<PathBuf>
     let record = Record {
         vm_pid,
         start_ticks,
+        launcher_pid: Some(getpid().as_raw()),
         hostname: config.name.clone(),
-        command: config.invocation.program.clone(),
-        args: config.invocation.args.clone(),
+        invocation: config.invocation.clone(),
     };
-    let path = dir.join(format!("{}.toml", record.id()));
+    let path = dir.join(record.filename());
     let mut temp = NamedTempFile::new_in(dir)?;
     temp.write_all(toml::to_string(&record)?.as_bytes())?;
     temp.persist(&path)
         .with_context(|| format!("publishing {}", path.display()))?;
     Ok(Some(path))
+}
+
+pub fn path_for(record: &Record) -> Result<PathBuf> {
+    Ok(runtime_directory()?.join(record.filename()))
 }
 
 pub fn unregister(record: Option<PathBuf>) -> Result<()> {
@@ -131,20 +149,9 @@ fn read_live_record(entry: &fs::DirEntry) -> Result<Option<Record>> {
         Err(err) => return Err(err.into()),
     };
     let record: Record = toml::from_str(&text)?;
+    ensure!(record.vm_pid > 0, "invalid container PID");
     let live = live_start_ticks(record.vm_pid)? == Some(record.start_ticks);
     Ok(live.then_some(record))
-}
-
-fn display_arg(arg: &str) -> String {
-    if arg.is_empty()
-        || arg
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
-    {
-        format!("{arg:?}")
-    } else {
-        arg.to_owned()
-    }
 }
 
 fn running_containers() -> Result<Vec<Record>> {
@@ -171,6 +178,26 @@ fn running_containers() -> Result<Vec<Record>> {
     Ok(records)
 }
 
+pub fn find_running(id_or_name: &str) -> Result<Record> {
+    let mut records = running_containers()?;
+    if let Some(index) = records.iter().position(|record| record.id() == id_or_name) {
+        return Ok(records.swap_remove(index));
+    }
+    let mut matches = records.into_iter().filter(|record| record.hostname == id_or_name);
+    let Some(record) = matches.next() else {
+        bail!("no running container matches {id_or_name:?}");
+    };
+    if let Some(other) = matches.next() {
+        let ids = std::iter::once(record.id())
+            .chain(std::iter::once(other.id()))
+            .chain(matches.map(|record| record.id()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("multiple running containers are named {id_or_name:?}; use an ID from crabber ps ({ids})");
+    }
+    Ok(record)
+}
+
 pub fn list_running() -> Result<()> {
     let records = running_containers()?;
     if records.is_empty() {
@@ -179,16 +206,12 @@ pub fn list_running() -> Result<()> {
     }
     println!("{:<20} {:<16} {:>7}  COMMAND", "ID", "NAME", "VM PID");
     for record in records {
-        let command = std::iter::once(&record.command)
-            .chain(&record.args)
-            .map(|arg| display_arg(arg))
-            .collect::<Vec<_>>()
-            .join(" ");
         println!(
-            "{:<20} {:<16} {:>7}  {command}",
+            "{:<20} {:<16} {:>7}  {}",
             record.id(),
             record.hostname.escape_debug().to_string(),
-            record.vm_pid
+            record.vm_pid,
+            record.invocation
         );
     }
     Ok(())
@@ -196,13 +219,16 @@ pub fn list_running() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stat;
+    use super::{ProcessStat, parse_stat};
 
     #[test]
     fn reads_start_ticks_after_the_entire_process_name() {
         let stat =
             b"351 (sh ) with \xff) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 3123 23";
-        assert_eq!(parse_stat(stat).unwrap(), Some(3123));
+        assert_eq!(
+            parse_stat(stat).unwrap(),
+            Some(ProcessStat { parent_pid: 4, start_ticks: 3123 })
+        );
         assert!(parse_stat(b"351 (sh) S 4 5").is_err());
     }
 

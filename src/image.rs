@@ -1,9 +1,10 @@
 use std::{
-    env,
+    env, fmt,
     fs::{self, File},
-    io::Read,
+    io::{self, IsTerminal, Read},
     path::{Component, Path},
     process::Command,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -33,6 +34,36 @@ pub enum BuildSource<'a> {
     Recipe(&'a Path),
 }
 
+struct BuildProgress {
+    step: usize,
+    total: usize,
+    started: Instant,
+    color: bool,
+}
+
+impl BuildProgress {
+    fn new(total: usize) -> Self {
+        Self {
+            step: 0,
+            total,
+            started: Instant::now(),
+            color: io::stderr().is_terminal()
+                && env::var_os("NO_COLOR").is_none()
+                && env::var("TERM").as_deref() != Ok("dumb"),
+        }
+    }
+
+    fn advance(&mut self, message: impl fmt::Display) {
+        self.step += 1;
+        let (accent, reset) = if self.color { ("\x1b[1;36m", "\x1b[0m") } else { ("", "") };
+        eprintln!("{accent}[{}/{}]{reset} {message}", self.step, self.total);
+    }
+
+    fn finished(&self, output: &Path) {
+        eprintln!("Built {} in {:.2?}", output.display(), self.started.elapsed());
+    }
+}
+
 pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
     let (mut config, recipe) = match source {
         BuildSource::Config(config) => (config.clone(), None),
@@ -56,6 +87,7 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
         }
     };
 
+    let mut progress = BuildProgress::new(recipe.as_ref().map_or(2, |(_, steps)| steps.len() + 2));
     let staging = tempdir().context("creating image build directory")?;
     let stage = staging.path().canonicalize()?;
     let source = config.root_filesystem.canonicalize().with_context(|| {
@@ -70,6 +102,7 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
         "image build directory is inside the base root filesystem"
     );
     let rootfs = stage.join(ROOTFS);
+    progress.advance(format_args!("FROM {}", source.display()));
     let copied = Command::new("cp")
         .args(["-a", "--no-preserve=ownership", "--"])
         .arg(&source)
@@ -86,10 +119,15 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
         for (line, step) in steps {
             match step {
                 Step::Env(key, value) => {
+                    progress.advance(format_args!("ENV {key}"));
                     config.environment_variables.insert(key, value);
                 }
-                Step::Cmd(invocation) => config.invocation = invocation,
+                Step::Cmd(invocation) => {
+                    progress.advance(format_args!("CMD {invocation}"));
+                    config.invocation = invocation;
+                }
                 Step::Run(invocation) => {
+                    progress.advance(format_args!("RUN {invocation}"));
                     let step_config = Config {
                         invocation,
                         ..config.clone()
@@ -103,6 +141,7 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
 
     config.root_filesystem = ROOTFS.into();
     config.mounts.clear();
+    progress.advance(format_args!("Exporting {}", output.display()));
     save(
         &stage,
         output,
@@ -110,7 +149,9 @@ pub fn build(source: BuildSource<'_>, output: &Path) -> Result<()> {
             version: IMAGE_VERSION,
             config,
         },
-    )
+    )?;
+    progress.finished(output);
+    Ok(())
 }
 
 fn run_step(stage: &Path, config: &Config) -> Result<()> {
@@ -121,6 +162,7 @@ fn run_step(stage: &Path, config: &Config) -> Result<()> {
         .env("PATH", container::DEFAULT_PATH)
         .arg("run-build-step")
         .arg(config_file)
+        .stdout(io::stderr())
         .status()
         .context("starting build container")?;
     ensure!(status.success(), "build container exited with {status}");

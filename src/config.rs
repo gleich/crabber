@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 
@@ -48,6 +48,29 @@ impl Invocation {
             program: "/bin/sh".to_owned(),
             args,
         }
+    }
+}
+
+impl fmt::Display for Invocation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        display_word(formatter, &self.program)?;
+        for word in &self.args {
+            write!(formatter, " ")?;
+            display_word(formatter, word)?;
+        }
+        Ok(())
+    }
+}
+
+fn display_word(formatter: &mut fmt::Formatter<'_>, word: &str) -> fmt::Result {
+    if word.is_empty()
+        || word
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
+    {
+        write!(formatter, "{word:?}")
+    } else {
+        formatter.write_str(word)
     }
 }
 
